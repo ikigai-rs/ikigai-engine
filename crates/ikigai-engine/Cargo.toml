@@ -38,8 +38,9 @@ oxrdf = { workspace = true, optional = true }
 # #3061); it carries every 0.2 floor.
 # 0.5.0 (ledger #3364) adds graph-written resources and shares one store with shacl 0.6.1.
 # 0.6.0 is the release on core 0.4 (ledger #3966), the store shacl 0.7.0 shares.
-# The requirement is also a ceiling below 0.7.0 (`<0.7.0`).
-ikigai-store = { version = "0.6.0", optional = true }
+# 0.7.1 is the release on core 0.5 (the core 0.5 cascade); the intray takes the same.
+# The requirement is also a ceiling below 0.8.0 (`<0.8.0`).
+ikigai-store = { version = "0.7.1", optional = true }
 # Only for the `RdfFormat` that scan takes (the store re-exports none of oxigraph's io types),
 # so it is the store's own oxigraph line. Without default features: the default is RocksDB.
 oxigraph = { version = "0.5", default-features = false, optional = true }
@@ -77,6 +78,10 @@ ikigai-fs = { workspace = true }
 # 0.5.0 is the release on core 0.3 (ledger #3062). Lisp's own tests dev-depend on this crate, so
 # at a core move this line comes out first and returns after lisp's release, as it did for
 # ledger #3061. 0.6.0 is the release on core 0.4 (ledger #3966).
+# Core 0.5 cascade (ledger #4624): waits for ikigai-lisp's release on core 0.5. 0.6.0 links core
+# 0.4, so the one test that binds it in a kernel,
+# `combined_read_only_and_lisp_profiles_allow_reads_but_deny_sinks` in `src/engine.rs`, is set
+# aside (`#[ignore]`) until then; move this pin to that release and restore the test.
 ikigai-lisp = "0.6.0"
 # Steel's parser accepts ordered-float 5.1+, but 5.5.1 requires Rust 1.90.
 # Keep the real-Lisp tests compatible with this workspace's Rust 1.89 MSRV.
@@ -86,6 +91,13 @@ ordered-float = "=5.4.0"
 # build here, not the reader out there — and `ikigai-vocab` parses its shapes for SYNTAX
 # only, so the real validator has to come from somewhere.
 ikigai-shacl = { workspace = true }
+# Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5. ikigai-shacl
+# 0.7 links ikigai-core 0.4, so its space cannot be bound in a core 0.5 kernel. The tests bind
+# `tests/support/shacl.rs` instead, which runs the real `urn:shacl:validate` on a kernel of
+# this OLD core and passes only text across. Dev-only: `cargo tree -i ikigai-core -e normal`
+# still shows one core. When ikigai-shacl ships on core 0.5, move it there, delete this alias
+# and the support file, and bind `ikigai_shacl::space()` again.
+ikigai-core-04 = { package = "ikigai-core", version = "0.4.3" }
 serde_json = { workspace = true }
 # The module recipe as one test over the plan space (`tests/conformance.rs`, plan-reader
 # only). 0.8.0 is the floor for `Suite::own` (the walk is scoped to the plan doors and the
@@ -105,5 +117,6 @@ serde_json = { workspace = true }
 # with `Suite::body_space` (the kernel's shared root); no plan door declares `reads_body`, so
 # BODY-INPUTS needs no content store. ⚠ `^0.12.0` is also a ceiling below 0.13.0.
 # 0.14.0 (ledger #3061) is the release on core 0.3.
-# 0.15.0 (ledger #3966) is the release on core 0.4. ⚠ `^0.15.0` is also a ceiling below 0.16.0.
-ikigai-conformance = "0.15.0"
+# 0.15.0 (ledger #3966) is the release on core 0.4.
+# 0.16.0 is the release on core 0.5 (the core 0.5 cascade). ⚠ `^0.16.0` is also a ceiling below 0.17.0.
+ikigai-conformance = "0.16.0"

@@ -23,7 +23,7 @@
 //! tuple's own graph and never leaves the host (see `parse_match`). And a template is bounded
 //! like every other door that parses caller SPARQL: refused over 1 MiB or nested past 64
 //! levels or past the store's algebra bounds, and parsed and evaluated on a stack sized for
-//! its text within a TIME budget, the caller answered with a `Timeout` at it (see
+//! its text within a TIME budget, the caller answered with an `OverBudget` at it (see
 //! `with_template`).
 //! A TUPLE is bounded the same way where a match parses it: one that nests RDF 1.2 triple
 //! terms deeper than 64 is refused at `out`, and one already on disk is never parsed, so it
@@ -334,7 +334,7 @@ pub fn space(root: PathBuf) -> EndpointSpace {
 ///
 /// The budget a request gets is chosen as `ikigai-store`'s doors choose theirs: the budget's
 /// base, raised by a `urn:cap:store:budget:<ms>` grant the caller's capability holds, the
-/// ceiling for root. Past it the caller is answered with a typed `Timeout`; an evaluation that
+/// ceiling for root. Past it the caller is answered with a typed `OverBudget`; an evaluation that
 /// cannot be stopped at once is counted, and while [`TimeBudget::max_overdue`] are still
 /// running a new `match=` is refused at once as `Unavailable`. Every space this mount serves
 /// shares the one budget (and so the one overdue count): that is what caps the cores a reader
@@ -1256,7 +1256,7 @@ fn take_id<'a>(inv: &'a Invocation<'_>) -> Result<Option<&'a str>> {
 /// pattern, for every pending tuple. So `work` runs inside [`EvaluationBudget::run`], which
 /// replaces `on_sparql_stack` and sizes the same stack:
 ///
-/// - the caller is answered at the budget with a typed `Timeout` naming it, never a partial
+/// - the caller is answered at the budget with a typed `OverBudget` naming it, never a partial
 ///   list, and the async thread it was waiting on is free again;
 /// - `work` gets the evaluation's [`CancellationToken`], hands it to every evaluation
 ///   ([`tuple_matches`]) and checks it between tuples, so an abandoned scan stops at the next
@@ -1267,7 +1267,7 @@ fn take_id<'a>(inv: &'a Invocation<'_>) -> Result<Option<&'a str>> {
 ///   enough to make oxigraph's PLANNER the cost (which no token reaches) is refused first.
 ///
 /// Decoding each tuple ([`TupleCodec::decode`]) happens inside `work`, so it counts inside the
-/// budget too: a slow codec over a large space is a `Timeout`, never an unbounded scan.
+/// budget too: a slow codec over a large space is an `OverBudget`, never an unbounded scan.
 ///
 /// `work` may outlive this call (an overdue evaluation runs on after its caller is answered),
 /// so it owns what it uses and must not make an EFFECT the caller could be told did not
@@ -1290,7 +1290,7 @@ where
 }
 
 /// What a scan answers when its token fired between two tuples. Its caller was already
-/// answered with the budget's own `Timeout`, so nobody reads this; it only ends the scan.
+/// answered with the budget's own `OverBudget`, so nobody reads this; it only ends the scan.
 fn canceled() -> Error {
     Error::Timeout("match: canceled at its time budget".to_string())
 }

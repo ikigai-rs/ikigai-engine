@@ -14,6 +14,11 @@
 //! failure with the signal named. (The harness `ikigai-intray`'s `match_stack.rs` uses.)
 #![cfg(feature = "plan-reader")]
 
+// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then binds
+// `ikigai_shacl::space()` again. See the file.
+#[path = "support/shacl.rs"]
+mod shacl;
+
 use std::process::Command;
 use std::sync::Arc;
 
@@ -36,7 +41,7 @@ fn nested(n: usize) -> String {
 /// One request to `door` (`validate`, `eval` or `requires`) with a plan nesting `n` deep.
 fn issue(door: &str, n: usize) -> Result<String, ikigai_core::Error> {
     let kernel = Kernel::new(Arc::new(ikigai_core::Fallback::new(vec![
-        Arc::new(ikigai_shacl::space()) as Arc<dyn ikigai_core::Space>,
+        Arc::new(shacl::space()) as Arc<dyn ikigai_core::Space>,
         Arc::new(ikigai_engine::plan_space::space()),
     ])));
     let request = Request::new(

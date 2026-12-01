@@ -8,7 +8,8 @@
 //!
 //! - the plan space itself, the space under test;
 //! - `ikigai_shacl::space()`, because `urn:plan:validate` (and `urn:plan:eval`, which
-//!   validates first) is a sub-request to `urn:shacl:validate`. It is ANOTHER module's door,
+//!   validates first) is a sub-request to `urn:shacl:validate`. Until ikigai-shacl is on core
+//!   0.5, that door is reached through `tests/support/shacl.rs`, under the same name. It is ANOTHER module's door,
 //!   held to the recipe by its own conformance test in ikigai-shacl, so the walk is scoped
 //!   with `Suite::own` to the plan doors and the stub: `shacl-validate` is INHERITED, listed
 //!   on the report's `inherited:` line and not walked at all (an opt-out still ran the static
@@ -29,6 +30,11 @@
 //!
 //! One space declaration: `plan_space::space()` is configuration-free, so it is self-named
 //! `urn:iki:space:engine:plan`.
+
+// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then binds
+// `ikigai_shacl::space()` again. See the file.
+#[path = "support/shacl.rs"]
+mod shacl;
 
 use ikigai_conformance::{Expected, Fixture, Suite};
 use ikigai_core::{
@@ -85,7 +91,7 @@ fn conforms() {
     // the same `Arc` to call `invoke` and `invoke_body` directly.
     let root = Arc::new(Fallback::new(vec![
         Arc::new(ikigai_engine::plan_space::space()) as Arc<dyn Space>,
-        Arc::new(ikigai_shacl::space()),
+        Arc::new(shacl::space()),
         Arc::new(EndpointSpace::new().bind(Exact::new("urn:t:hello"), hello())),
     ]));
     let kernel = Kernel::with_meta_renderer(root.clone(), Arc::new(JsonRenderer));

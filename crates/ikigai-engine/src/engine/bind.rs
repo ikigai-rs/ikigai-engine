@@ -345,6 +345,12 @@ fn undeclared(target: &str, declared: &[String], name: &str) -> String {
     )
 }
 
+// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then the
+// tests bind `ikigai_shacl::space()` again. See the file.
+#[cfg(all(test, feature = "plan-reader"))]
+#[path = "../../tests/support/shacl.rs"]
+mod shacl;
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -354,6 +360,8 @@ mod tests {
         FnEndpoint, Invocation, Iri, Kernel, MetaRenderer, ReprType, Representation, Space, Verb,
     };
 
+    #[cfg(feature = "plan-reader")]
+    use super::shacl;
     use crate::engine::{Action, Engine};
     use crate::names::parse_names;
 
@@ -614,7 +622,7 @@ mod tests {
                 .bind(Exact::new("urn:iki:fn:toUpper"), builtins::to_upper()),
         );
         // `urn:plan:eval` validates every plan before it runs it.
-        let shacl: Arc<dyn Space> = Arc::new(ikigai_shacl::space());
+        let shacl: Arc<dyn Space> = Arc::new(shacl::space());
 
         let held = Arc::new(Mutex::new(None));
         let root: Arc<dyn Space> =
@@ -693,7 +701,7 @@ mod tests {
                     }),
                 ),
         );
-        let shacl: Arc<dyn Space> = Arc::new(ikigai_shacl::space());
+        let shacl: Arc<dyn Space> = Arc::new(shacl::space());
         let held = Arc::new(Mutex::new(None));
         let root: Arc<dyn Space> =
             Arc::new(Fallback::new(vec![beside.clone(), host(held.clone())]));

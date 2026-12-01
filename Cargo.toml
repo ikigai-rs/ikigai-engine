@@ -93,7 +93,9 @@ members = ["crates/*"]
 # instead of being dropped, so it no longer falls through to waiting stdin. A grammar fix,
 # no public type changed: a patch.
 # 0.7.3 (ledger #4377): refuse unreadable optional arguments using the core 0.4.3 readers.
-version = "0.7.3"
+# 0.8.0 (ledger #4624, the core 0.5 cascade, wave 2): the re-pin onto
+# ikigai-core 0.5.7. Core's types are in all three crates' APIs, so a new core is the next minor.
+version = "0.8.0"
 edition = "2021"
 # Measured 2026-10-26, not assumed: 1.89 is the first toolchain that builds the workspace.
 # `ikigai-intray` takes the lease with `std::fs::File::try_lock` (stable in 1.89; 1.88 refuses
@@ -153,8 +155,10 @@ homepage = "https://github.com/ikigai-rs/ikigai-engine"
 # `Scope::spaces()` / `levels()` leave the public API) and structured denials
 # (`Error::Denied(Denial)`). 0.4.2 adds `Endpoint::meta_failure` (ledger #4050).
 # 0.4.3 adds the optional inline argument readers (ledger #4377).
-# ⚠ `^0.4.3` is also a ceiling below 0.5.0.
-ikigai-core = "0.4.3"
+# 0.5.7 (ledger #4624): the core 0.5 cascade, 0.5.7 = clean reuse on by default.
+# 0.5.0 changed `Invocation::time_left` to operational time (the kernel's own clock); the
+# resolver's `RunContext` reports it as given. ⚠ `^0.5.7` is also a ceiling below 0.6.0.
+ikigai-core = "0.5.7"
 # Raised with core, in lockstep. 0.1.70 is the first version carrying the PROCESS vocabulary
 # (`ik:Process`/`ik:Step`/`ik:Argument`/`ik:Fork`, the plan shapes in `SHAPES`, and the
 # `ikigai_vocab::plan` IRI builders) that the engine's `plan.rs` renders and reads; the tests
@@ -170,12 +174,15 @@ ikigai-core = "0.4.3"
 # above.
 # 0.4.0 moves with core 0.4.0 (scope opacity, structured denials; the cascade, ledger #3966);
 # 0.4.2 moves with core 0.4.2. ⚠ `^0.4.2` is also a ceiling below 0.5.0.
-ikigai-vocab = "0.4.2"
+# 0.5.7 moves with core 0.5.7 (the core 0.5 cascade, 0.5.7 = clean reuse on by default).
+# ⚠ `^0.5.7` is also a ceiling below 0.6.0.
+ikigai-vocab = "0.5.7"
 # Dev-dependency of the engine (its end-to-end tests mount the real file module). 0.1.8 is a
 # SECURITY floor (audit round 3, ledger #856): the jail authorizes the file it actually opens.
 # 0.2.2 was the release on core 0.2 (ledger #2349). 0.4.0 is the release on core 0.3 (ledger
 # #3061); it carries that floor. 0.6.0 is the release on core 0.4 (ledger #3966).
-ikigai-fs = "0.6.0"
+# 0.7.0 is the release on core 0.5 (the core 0.5 cascade).
+ikigai-fs = "0.7.0"
 # Dev-dependency of the engine: every rendered `ik:Process` graph is validated against the
 # published shapes. Default features stay on, so the validator is rudof, as on a cli host.
 # 0.3.4 is a SECURITY floor (ledger #1326) and 0.3.6 was cli's pin. 0.5.0 is the newest
@@ -184,7 +191,7 @@ ikigai-fs = "0.6.0"
 # 0.7.0 is the release on core 0.4 (ledger #3966), on store 0.6.0.
 # The requirement is also a ceiling below 0.8.0 (`<0.8.0`).
 ikigai-shacl = "0.7.0"
-ikigai-resolve = { path = "crates/ikigai-resolve", version = "0.7.3" }
+ikigai-resolve = { path = "crates/ikigai-resolve", version = "0.8.0" }
 futures = "0.3"
 # Turtle parsing for the engine's plan face, reading a stored `ik:Process` graph back.
 # Default features only: no tokio, so `ikigai-engine` still compiles to wasm. oxttl pins

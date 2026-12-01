@@ -1939,7 +1939,8 @@ pub struct RunContext {
 impl RunContext {
     /// The run `inv` is part of, as a mount reads it: the pool's
     /// [`remaining`](ikigai_core::RetryBudget::remaining) count and
-    /// [`Invocation::time_left`].
+    /// [`Invocation::time_left`]. Since ikigai-core 0.5.0 the time left is measured on the
+    /// kernel's operational clock, so a temporal corridor's pinned instant does not move it.
     pub fn of(inv: &Invocation<'_>) -> Self {
         RunContext {
             retries: inv.retry_budget().map(|pool| pool.remaining()),
