@@ -17,7 +17,8 @@
 //!
 //! Nothing refused it; each pattern multiplied the cost by about 10. The fix runs every match
 //! inside `ikigai_store::EvaluationBudget::run` (one per mounted space, cloned): the caller is
-//! answered with a typed `Timeout` at the budget, the evaluation gets the cancellation token,
+//! answered with a typed `OverBudget` at the budget (a `Timeout` before ikigai-store 0.7,
+//! ledger #4504), the evaluation gets the cancellation token,
 //! what still runs is counted and capped, and the store's algebra bounds apply first.
 
 mod common;
@@ -104,13 +105,13 @@ fn taker() -> Vec<String> {
     vec![CAP_TAKE.to_string()]
 }
 
-fn assert_timeout(result: Result<String, Error>, budget_ms: u64) {
+fn assert_over_budget(result: Result<String, Error>, budget_ms: u64) {
     match result {
-        Err(Error::Timeout(message)) => assert!(
-            message.contains(&format!("{budget_ms} ms")),
-            "the refusal names the budget: {message}"
+        Err(Error::OverBudget { detail }) => assert!(
+            detail.contains(&format!("{budget_ms} ms")),
+            "the refusal names the budget: {detail}"
         ),
-        other => panic!("expected a Timeout naming {budget_ms} ms, got {other:?}"),
+        other => panic!("expected an OverBudget naming {budget_ms} ms, got {other:?}"),
     }
 }
 
@@ -142,7 +143,7 @@ fn rd_match_is_answered_at_its_budget_and_the_worker_is_counted_until_it_ends() 
     let budget = EvaluationBudget::new(TimeBudget::new(ms(50)));
     let (k, _) = seeded("budget-rd", budget.clone());
     let start = now();
-    assert_timeout(matching(&k, "rd", &reader(), &template(6)), 50);
+    assert_over_budget(matching(&k, "rd", &reader(), &template(6)), 50);
     let answered = start.elapsed();
     // Before: 0.74 s at k=6 and 9 s at k=7, answered `Ok` whatever it cost.
     assert!(answered < ms(1_050), "answered after {answered:?}");
@@ -180,7 +181,7 @@ fn a_slow_supplied_tuple_times_out_the_read_instead_of_returning_stored_hits() {
     };
     assert_eq!(matching(Vec::new()), Ok(stored_id));
     let slow = tuple_turtle();
-    assert_timeout(matching(vec![(tuple_id(&slow), slow)]), 50);
+    assert_over_budget(matching(vec![(tuple_id(&slow), slow)]), 50);
     settles(&budget);
 }
 
@@ -189,7 +190,7 @@ fn take_match_is_answered_at_its_budget_and_consumes_nothing() {
     let budget = EvaluationBudget::new(TimeBudget::new(ms(50)));
     let (k, id) = seeded("budget-take", budget.clone());
     let start = now();
-    assert_timeout(matching(&k, "take", &taker(), &template(6)), 50);
+    assert_over_budget(matching(&k, "take", &taker(), &template(6)), 50);
     assert!(
         start.elapsed() < ms(1_050),
         "answered after {:?}",
@@ -205,7 +206,7 @@ fn take_match_is_answered_at_its_budget_and_consumes_nothing() {
 fn at_the_overdue_cap_a_new_match_is_refused_at_once_until_one_ends() {
     let budget = EvaluationBudget::new(TimeBudget::new(ms(50)).with_max_overdue(1));
     let (k, _) = seeded("budget-cap", budget.clone());
-    assert_timeout(matching(&k, "rd", &reader(), &template(7)), 50);
+    assert_over_budget(matching(&k, "rd", &reader(), &template(7)), 50);
     // The worker outlived its caller: oxigraph checks the token only where it touches the
     // dataset, and k=7 spends its time in a cross product already in memory (the store
     // measured it stopping ~0.9 s after a 50 ms token, debug).
@@ -236,7 +237,7 @@ fn a_budget_grant_raises_the_base_and_a_legitimate_match_still_answers() {
     let budget = EvaluationBudget::new(TimeBudget::new(ms(1)));
     let (k, id) = seeded("budget-grant", budget.clone());
     // 1 ms is too little for a k=5 cross product (~90 ms, debug) …
-    assert_timeout(matching(&k, "rd", &reader(), &template(5)), 1);
+    assert_over_budget(matching(&k, "rd", &reader(), &template(5)), 1);
     // Let that worker end first: the default overdue cap follows the core count, and on a
     // small runner one overdue evaluation already refuses the next (`Unavailable`).
     settles(&budget);

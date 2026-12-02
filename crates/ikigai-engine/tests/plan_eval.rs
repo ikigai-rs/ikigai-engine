@@ -20,6 +20,11 @@
 //! * `urn:plan:requires` derives the right scopes, and a run under a narrower capability is
 //!   refused exactly where it said.
 
+// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then binds
+// `ikigai_shacl::space()` again. See the file.
+#[path = "support/shacl.rs"]
+mod shacl;
+
 use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
@@ -315,7 +320,7 @@ fn world() -> World {
 
     let space: Arc<dyn ikigai_core::Space> = Arc::new(ikigai_core::Fallback::new(vec![
         Arc::new(space) as Arc<dyn ikigai_core::Space>,
-        Arc::new(ikigai_shacl::space()),
+        Arc::new(shacl::space()),
         Arc::new(ikigai_engine::plan_space::space()),
     ]));
     let kernel = Kernel::with_meta_renderer(Arc::clone(&space), Arc::new(JsonRenderer));
@@ -410,7 +415,7 @@ fn shout_engine() -> Engine {
     Engine::new(Arc::new(Kernel::with_meta_renderer(
         Arc::new(ikigai_core::Fallback::new(vec![
             Arc::new(space),
-            Arc::new(ikigai_shacl::space()),
+            Arc::new(shacl::space()),
             Arc::new(ikigai_engine::plan_space::space()),
         ])),
         Arc::new(JsonRenderer),

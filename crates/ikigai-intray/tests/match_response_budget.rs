@@ -70,7 +70,7 @@ fn rendering_matching_ids_is_inside_the_time_budget() {
         "the response allocation was exercised"
     );
     assert!(
-        matches!(result, Err(Error::Timeout(_))),
+        matches!(result, Err(Error::OverBudget { .. })),
         "slow response rendering escaped the budget: {result:?} after {elapsed:?}"
     );
     assert!(
