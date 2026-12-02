@@ -6541,62 +6541,50 @@ mod tests {
         );
     }
 
-    // Core 0.5 cascade (ledger #4624): waits for ikigai-lisp's release on core 0.5.
-    // ikigai-lisp 0.6 links ikigai-core 0.4, so its space cannot be bound in this core 0.5
-    // kernel, and the Lisp `source`/`sink` it evaluates must reach THIS kernel under THIS
-    // engine's capability, which no text-only bridge to an old kernel would keep. The body is
-    // kept as it was, compiled out; restore it with the release.
     #[test]
-    #[ignore = "core 0.5 cascade: restore when ikigai-lisp is on core 0.5"]
     fn combined_read_only_and_lisp_profiles_allow_reads_but_deny_sinks() {
-        #[cfg(any())]
-        {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target")
-                .join(format!("cap-profiles-{}", std::process::id()));
-            std::fs::create_dir_all(&root).unwrap();
-            let root = root.canonicalize().unwrap();
-            std::fs::write(root.join("notes.txt"), "40").unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("cap-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("notes.txt"), "40").unwrap();
 
-            for command in ["cap read-only lisp", "cap seal read-only lisp"] {
-                let engine = Engine::new(Kernel::with_meta_renderer(
-                    Arc::new(ikigai_core::Fallback::new(vec![
-                        Arc::new(ikigai_fs::space(&root)),
-                        Arc::new(ikigai_lisp::space()),
-                    ])),
-                    Arc::new(JsonRenderer),
-                ));
-                engine.define_cap_profile(
-                    "read-only",
-                    [format!("urn:cap:fs:read:{}", root.display())],
-                );
-                engine.define_cap_profile("lisp", ["urn:cap:lisp"]);
-                output(engine.eval(command)).unwrap();
-                assert_eq!(
-                    output(engine.eval("source urn:file:notes.txt")).unwrap(),
-                    "40"
-                );
-                assert_eq!(output(engine.eval("(+ 40 2)")).unwrap().trim_end(), "42");
-                assert_eq!(
-                    output(engine.eval(r#"(+ 2 (string->number (source "urn:file:notes.txt")))"#))
-                        .unwrap()
-                        .trim_end(),
-                    "42"
-                );
-                for sink in [
-                    r#"(sink "urn:file:notes.txt" "nope")"#,
-                    "sink urn:file:notes.txt nope",
-                ] {
-                    let err = output(engine.eval(sink)).expect_err("read-only refuses writes");
-                    assert!(err.to_ascii_lowercase().contains("denied"), "{sink}: {err}");
-                }
-                assert_eq!(
-                    std::fs::read_to_string(root.join("notes.txt")).unwrap(),
-                    "40"
-                );
+        for command in ["cap read-only lisp", "cap seal read-only lisp"] {
+            let engine = Engine::new(Kernel::with_meta_renderer(
+                Arc::new(ikigai_core::Fallback::new(vec![
+                    Arc::new(ikigai_fs::space(&root)),
+                    Arc::new(ikigai_lisp::space()),
+                ])),
+                Arc::new(JsonRenderer),
+            ));
+            engine.define_cap_profile("read-only", [format!("urn:cap:fs:read:{}", root.display())]);
+            engine.define_cap_profile("lisp", ["urn:cap:lisp"]);
+            output(engine.eval(command)).unwrap();
+            assert_eq!(
+                output(engine.eval("source urn:file:notes.txt")).unwrap(),
+                "40"
+            );
+            assert_eq!(output(engine.eval("(+ 40 2)")).unwrap().trim_end(), "42");
+            assert_eq!(
+                output(engine.eval(r#"(+ 2 (string->number (source "urn:file:notes.txt")))"#))
+                    .unwrap()
+                    .trim_end(),
+                "42"
+            );
+            for sink in [
+                r#"(sink "urn:file:notes.txt" "nope")"#,
+                "sink urn:file:notes.txt nope",
+            ] {
+                let err = output(engine.eval(sink)).expect_err("read-only refuses writes");
+                assert!(err.to_ascii_lowercase().contains("denied"), "{sink}: {err}");
             }
-            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+                "40"
+            );
         }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
