@@ -8,12 +8,6 @@
 //! came from the corridor's binding, and no call on the path left the chain (a call on a
 //! method without a chain is logged as `UNSCOPED`).
 
-#[cfg(feature = "plan-reader")]
-// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then binds
-// `ikigai_shacl::space()` again. See the file.
-#[path = "support/shacl.rs"]
-mod shacl;
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -857,7 +851,7 @@ mod stored_plan {
         );
         let root = Arc::new(ikigai_core::Fallback::new(vec![
             Arc::new(root_space()) as Arc<dyn Space>,
-            Arc::new(shacl::space()),
+            Arc::new(ikigai_shacl::space()),
             Arc::new(ikigai_engine::plan_space::space()),
         ]));
         let (engine, calls) = engine_over(kernel_over(root));

@@ -8,11 +8,6 @@
 //! Reader-only: without `plan-reader` a stored plan cannot be executed.
 #![cfg(feature = "plan-reader")]
 
-// Core 0.5 cascade (ledger #4624): waits for ikigai-shacl's release on core 0.5, then binds
-// `ikigai_shacl::space()` again. See the file.
-#[path = "support/shacl.rs"]
-mod shacl;
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -203,7 +198,7 @@ fn world() -> World {
     let kernel = Arc::new(Kernel::with_meta_renderer(
         Arc::new(ikigai_core::Fallback::new(vec![
             Arc::new(space) as Arc<dyn ikigai_core::Space>,
-            Arc::new(shacl::space()),
+            Arc::new(ikigai_shacl::space()),
             Arc::new(ikigai_engine::plan_space::space()),
         ])),
         Arc::new(JsonRenderer),

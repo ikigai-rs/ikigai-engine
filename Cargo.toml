@@ -189,8 +189,9 @@ ikigai-fs = "0.7.0"
 # release and the one on core 0.2 (ledger #2349). 0.6.0 is the release on core 0.3 (ledger
 # #3061). 0.6.1 (ledger #3364) moves to store 0.5.0 so the graph links one store.
 # 0.7.0 is the release on core 0.4 (ledger #3966), on store 0.6.0.
-# The requirement is also a ceiling below 0.8.0 (`<0.8.0`).
-ikigai-shacl = "0.7.0"
+# 0.8.0 is the release on core 0.5 (the core 0.5 cascade).
+# The requirement is also a ceiling below 0.9.0 (`<0.9.0`).
+ikigai-shacl = "0.8.0"
 ikigai-resolve = { path = "crates/ikigai-resolve", version = "0.8.0" }
 futures = "0.3"
 # Turtle parsing for the engine's plan face, reading a stored `ik:Process` graph back.
