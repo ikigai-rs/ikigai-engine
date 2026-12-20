@@ -1110,6 +1110,22 @@ impl Engine {
         block_on(self.eval_async(line))
     }
 
+    /// Evaluate a frontend's background read without treating it as typed input.
+    /// This never changes the `:lisp` buffer; the mode commands `:lisp` and
+    /// `:end` are ignored. Other commands have the same behavior as [`eval`](Self::eval).
+    pub fn eval_background(&self, line: &str) -> Action {
+        block_on(self.eval_background_async(line))
+    }
+
+    /// Async form of [`eval_background`](Self::eval_background).
+    pub async fn eval_background_async(&self, line: &str) -> Action {
+        let line = line.trim();
+        if matches!(split_first_word(line).0, ":lisp" | ":end") {
+            return Action::Noop;
+        }
+        self.eval_command(line).await
+    }
+
     /// Evaluate an arbitrary Lisp program as one unit — the entry point the TUI's
     /// scratch buffer uses. Unlike [`eval`](Self::eval), which paren-sniffs a single
     /// line, this routes the whole (possibly multi-line) `src` straight to
@@ -1156,6 +1172,10 @@ impl Engine {
             return self.eval_lisp_mode(line).await;
         }
 
+        self.eval_command(line).await
+    }
+
+    async fn eval_command(&self, line: &str) -> Action {
         // A comment (ledger #2485): a line whose first non-blank character is `#`, so a
         // script's shebang and `# @param` lines are comments too. A `#` anywhere else keeps
         // its meaning (`in=#243`).
@@ -5122,6 +5142,68 @@ mod tests {
             Arc::new(EndpointSpace::new().bind(Exact::new("urn:lisp:eval"), eval)),
             Arc::new(JsonRenderer),
         ))
+    }
+
+    fn test_clock_space() -> EndpointSpace {
+        let clock = FnEndpoint::new("clock", |_: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"now".to_vec(),
+            ))
+        })
+        .with_description(
+            Description::new("clock")
+                .verb(Verb::Source)
+                .output("text/plain"),
+        );
+        EndpointSpace::new().bind(Exact::new("urn:time:now"), clock)
+    }
+
+    #[test]
+    fn background_read_does_not_enter_lisp_buffer() {
+        let engine = lisp_echo_engine();
+        engine.eval(":lisp");
+        engine.eval_background("source urn:time:now");
+        engine.eval("(define (twice n) (+ n n))");
+        engine.eval("(twice 3)");
+        assert_eq!(
+            output(engine.eval("")).unwrap(),
+            "evaluated: (define (twice n) (+ n n))\n(twice 3)"
+        );
+    }
+
+    #[test]
+    fn background_read_matches_eval_and_preserves_mode() {
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(ikigai_core::Fallback::new(vec![
+                Arc::new(test_clock_space()),
+                Arc::new(ikigai_lisp::space()),
+            ])),
+            Arc::new(JsonRenderer),
+        ));
+        assert_eq!(
+            output(engine.eval_background("source urn:time:now")).unwrap(),
+            "now"
+        );
+        assert_eq!(
+            output(block_on(
+                engine.eval_background_async("source urn:time:now")
+            )),
+            output(engine.eval("source urn:time:now"))
+        );
+        assert!(matches!(engine.eval_background(":lisp"), Action::Noop));
+        assert_eq!(output(engine.eval("(+ 1 2)")).unwrap().trim(), "3");
+        engine.eval(":lisp");
+        assert_eq!(
+            output(engine.eval_background("source urn:time:now")).unwrap(),
+            "now"
+        );
+        engine.eval("(define (twice n) (+ n n))");
+        assert!(matches!(engine.eval_background(":lisp"), Action::Noop));
+        assert!(matches!(engine.eval_background(":end"), Action::Noop));
+        assert!(matches!(engine.eval_background(""), Action::Noop));
+        engine.eval("(twice 3)");
+        assert_eq!(output(engine.eval("")).unwrap().trim(), "6");
     }
 
     #[test]
