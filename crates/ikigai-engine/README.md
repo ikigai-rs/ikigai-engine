@@ -155,6 +155,9 @@ nothing. Only a batch's idle stdin (a `-c` run whose piped stdin never offered a
 `Engine::set_piped_input_polled`) sends no `content` at all, and only to the one `sink` that
 took it; a stdin already at its end (`< /dev/null`) sends an empty body.
 
+Unlike `sink`, a `delete` with no value omits `content`. Empty stdin also supplies no value
+to `delete`. To send an empty value explicitly, use `content=""` where the target declares it.
+
 A caller that builds the `Request` itself can leave `content` out, so an endpoint that tells
 missing from empty behaves differently at the REPL than when called directly. If blank content
 means a missing argument to your endpoint, treat it as one, so that both ways of calling it get

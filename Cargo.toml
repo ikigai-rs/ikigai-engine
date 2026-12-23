@@ -95,8 +95,8 @@ members = ["crates/*"]
 # 0.7.3 (ledger #4377): refuse unreadable optional arguments using the core 0.4.3 readers.
 # 0.8.0 (ledger #4624, the core 0.5 cascade, wave 2): the re-pin onto
 # ikigai-core 0.5.7. Core's types are in all three crates' APIs, so a new core is the next minor.
-# 0.8.1 (ledger #5168): add background evaluation without touching the Lisp buffer.
-version = "0.8.1"
+# 0.8.2 (ledger #5213): omit content on Delete when no value was supplied.
+version = "0.8.2"
 edition = "2021"
 # Measured 2026-10-26, not assumed: 1.89 is the first toolchain that builds the workspace.
 # `ikigai-intray` takes the lease with `std::fs::File::try_lock` (stable in 1.89; 1.88 refuses
@@ -193,7 +193,7 @@ ikigai-fs = "0.7.0"
 # 0.8.0 is the release on core 0.5 (the core 0.5 cascade).
 # The requirement is also a ceiling below 0.9.0 (`<0.9.0`).
 ikigai-shacl = "0.8.0"
-ikigai-resolve = { path = "crates/ikigai-resolve", version = "0.8.1" }
+ikigai-resolve = { path = "crates/ikigai-resolve", version = "0.8.2" }
 futures = "0.3"
 # Turtle parsing for the engine's plan face, reading a stored `ik:Process` graph back.
 # Default features only: no tokio, so `ikigai-engine` still compiles to wasm. oxttl pins

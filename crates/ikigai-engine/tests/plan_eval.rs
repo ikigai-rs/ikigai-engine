@@ -230,6 +230,18 @@ fn world() -> World {
             ),
         );
     }
+    space = space.bind(
+        Exact::new("urn:demo:delete"),
+        stub(
+            "delete",
+            &log,
+            Description::new("delete")
+                .verb(Verb::Delete)
+                .input(input("content").optional()),
+            false,
+            |_| "deleted".to_string(),
+        ),
+    );
     // The three decision tables: a verdict per checked line, and a filter.
     for (name, verdict) in [("strict", "gone"), ("lenient", "review")] {
         space = space.bind(
@@ -1210,4 +1222,33 @@ fn a_step_reached_through_a_bound_name_is_not_dead() {
         assert!(report.contains(" conforms:"), "{verb}: {report}");
         assert!(!report.contains("warning"), "{report}");
     }
+}
+
+#[test]
+fn delete_plan_step_omits_unfed_content_and_receives_pipeline_value() {
+    let plan = r#"
+@prefix ik: <https://ikigai-rs.dev/ns#> .
+<urn:plan:delete> a ik:Process ; ik:step <urn:plan:delete:step:1> ;
+    ik:result <urn:plan:delete:step:1> .
+<urn:plan:delete:step:1> a ik:Step ; ik:verb "Delete" ; ik:resolves <urn:demo:delete> .
+"#;
+    let w = world();
+    w.eval(plan, &[], &Capability::root()).unwrap();
+    assert_eq!(w.drain(), ["Delete urn:demo:delete []"]);
+
+    let fed = plan.replace(
+        "ik:step <urn:plan:delete:step:1> ;",
+        "ik:step <urn:plan:delete:step:1>, <urn:plan:delete:step:2> ;",
+    ).replace(
+        "ik:resolves <urn:demo:delete> .",
+        "ik:resolves <urn:demo:delete> ; ik:pipeFrom <urn:plan:delete:step:2> .\n<urn:plan:delete:step:2> a ik:Step ; ik:verb \"Source\" ; ik:resolves <urn:demo:store> .",
+    );
+    w.eval(&fed, &[], &Capability::root()).unwrap();
+    assert_eq!(
+        w.drain(),
+        [
+            "Source urn:demo:store []",
+            "Delete urn:demo:delete [content=stored]"
+        ]
+    );
 }
