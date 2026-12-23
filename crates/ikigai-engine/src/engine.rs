@@ -2158,8 +2158,8 @@ impl Engine {
         }
         // The verbatim remainder is the content. When a `sink` carries none, a one-shot piped
         // stdin payload feeds it instead — so a value (e.g. a secret) can be piped in without
-        // ever appearing on the command line. Empty otherwise (e.g. a no-body delete): a
-        // content-less `sink` still sends `content`, empty (see `run_sink`).
+        // ever appearing on the command line. A content-less `sink` still sends `content`,
+        // empty (see `run_sink`); a delete without a value omits it.
         let content = if tail.is_empty() && verb == Verb::Sink {
             // Take FIRST, then read: a deferred reader may block, and holding the
             // RefCell borrow across that is a deadlock waiting to happen.
@@ -2181,12 +2181,22 @@ impl Engine {
             // when its contract declares `content` (the ledger's claim DELETE takes a release
             // note there). Narrower than the sink rule on purpose: a delete with no use for a
             // body never reads stdin, so `ikigai -c 'delete …'` on an inherited, idle pipe
-            // costs nothing (the ledger #1088 hazard). An idle stdin sends what a delete
-            // without one always sent.
+            // costs nothing (the ledger #1088 hazard).
             let piped = self.piped_input.borrow_mut().take();
-            piped
-                .and_then(|piped| piped.read("content"))
-                .unwrap_or_default()
+            match piped.and_then(|piped| piped.read("content")) {
+                Some(bytes) => bytes,
+                None => {
+                    return Ok(RoutedRequest {
+                        request,
+                        contract: needs_contract.then_some(description),
+                    });
+                }
+            }
+        } else if tail.is_empty() && verb == Verb::Delete {
+            return Ok(RoutedRequest {
+                request,
+                contract: needs_contract.then_some(description),
+            });
         } else if verb == Verb::Sink {
             // The NARROW quote rule (ledger #1069): a remainder that is one quoted token is
             // unquoted exactly as `content="…"` is; anything else is verbatim.
@@ -5580,7 +5590,7 @@ mod tests {
     }
 
     /// The delete half of ledger #1305: a bare `delete` on a known-empty stdin fetches no
-    /// contract and sends what it always sent (an empty body); one whose stdin has bytes
+    /// contract and omits the body; one whose stdin has bytes
     /// still fetches, and takes them.
     #[test]
     fn a_known_empty_stdin_fetches_no_contract_for_a_delete() {
@@ -5591,7 +5601,7 @@ mod tests {
             _ => panic!("expected Action::Output"),
         };
         engine.set_piped_input_probed(|| Some(Vec::new()), || true);
-        assert_eq!(run("delete urn:claim"), "content:");
+        assert_eq!(run("delete urn:claim"), "no-content");
         assert_eq!(metas.load(Ordering::SeqCst), 0);
         engine.set_piped_input_probed(|| Some(b"note".to_vec()), || false);
         assert_eq!(run("delete urn:claim"), "content:note");
@@ -5936,11 +5946,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn bare_delete_omits_content() {
+        let engine = delete_probe_engine();
+        let Action::Output(entry) = engine.eval("delete urn:plain") else {
+            panic!("expected output");
+        };
+        assert_eq!(entry.result.unwrap(), "no-content");
+        let Action::Output(entry) = engine.eval("delete urn:claim") else {
+            panic!("expected output");
+        };
+        assert_eq!(entry.result.unwrap(), "no-content");
+        let Action::Output(entry) = engine.eval("sink urn:plain") else {
+            panic!("expected output");
+        };
+        assert_eq!(entry.result.unwrap(), "content:");
+    }
+
     /// ledger #1230: `printf note | ikigai -c "delete urn:iki:ledger:claim item=N"` sent the
     /// delete with NO note, because a batch's stdin reached only a content-less `sink`. A
     /// content-less `delete` whose contract declares `content` takes it now; one that declares
     /// no body never reads stdin (so an inherited idle pipe costs it nothing); an idle stdin
-    /// sends what a delete without one always sent; and a named or trailing body wins.
+    /// sends no body; and a named or trailing body wins.
     #[test]
     fn a_batch_stdin_reaches_a_delete_that_declares_content() {
         let engine = delete_probe_engine();
@@ -5952,7 +5979,7 @@ mod tests {
         assert_eq!(run("delete urn:claim item=7"), "content:released: done");
         assert_eq!(
             run("delete urn:claim item=7"),
-            "content:",
+            "no-content",
             "stdin is one-shot"
         );
 
@@ -5962,7 +5989,7 @@ mod tests {
             seen.set(true);
             Some(b"stdin".to_vec())
         });
-        assert_eq!(run("delete urn:plain item=7"), "content:");
+        assert_eq!(run("delete urn:plain item=7"), "no-content");
         assert!(!read.get(), "a delete with no `content` never reads stdin");
         // ...and the payload is still there for the delete that does take it.
         assert_eq!(run("delete urn:claim item=7"), "content:stdin");
@@ -5970,8 +5997,8 @@ mod tests {
         engine.set_piped_input_polled(|| None);
         assert_eq!(
             run("delete urn:claim item=7"),
-            "content:",
-            "idle: as before"
+            "no-content",
+            "idle stdin sends no body"
         );
 
         engine.set_piped_input(b"piped".to_vec());
