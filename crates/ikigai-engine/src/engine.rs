@@ -3428,7 +3428,7 @@ fn undeclared_argument_with_fill(
         let names: Vec<String> = declared.iter().map(|name| format!("`{name}`")).collect();
         format!("its arguments: {}", names.join(", "))
     };
-    let fill = fill.unwrap_or_else(|| match declared {
+    let fill = fill.unwrap_or(match declared {
         [only] => only.as_str(),
         _ => "<argument>",
     });
