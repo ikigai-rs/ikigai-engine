@@ -806,8 +806,8 @@ impl Engine {
         self.scope.borrow().clone()
     }
 
-    /// Provide a one-shot piped-stdin payload LAZILY: `read` runs only if a content-less
-    /// `sink` actually asks for it.
+    /// Provide a one-shot piped-stdin payload LAZILY: `read` runs when a command needs
+    /// the input, including when a sink checks for a second body.
     ///
     /// The eager version hung. Reading stdin to EOF before running the commands blocks
     /// whenever stdin is a non-TTY that never closes — an inherited pipe from an editor, a
@@ -2130,6 +2130,23 @@ impl Engine {
             words.push((key, value));
             tail = after;
         }
+        if verb == Verb::Sink && description.is_some() && !open {
+            let word = split_first_word(tail).0;
+            if let Some((key, _)) = word.split_once('=') {
+                if looks_like_argument_name(key) && !declared.iter().any(|name| name == key) {
+                    let word = take_named_arg_where(tail, |_| true)
+                        .map(|(_, _, after)| tail[..tail.len() - after.len()].trim_end())
+                        .unwrap_or(word);
+                    return Err(undeclared_argument_with_fill(
+                        iri.as_str(),
+                        &declared,
+                        key,
+                        word,
+                        Some("content"),
+                    ));
+                }
+            }
+        }
         // A list argument's repeats join; any other repeat is refused (ledger #387, #1547).
         let pairs: Vec<(&str, &str)> = words.iter().map(|(k, v)| (*k, v.as_str())).collect();
         for (key, value) in join_named(description.as_ref(), verb, &pairs)? {
@@ -2143,14 +2160,26 @@ impl Engine {
         // while `urn:kernel:actions` went on advertising `content` as a named argument.
         // A remainder *alongside* `content=` is two bodies with no rule for choosing
         // between them, so refuse rather than pick one and drop the other.
-        if content_named {
-            if !tail.is_empty() {
+        if content_named && !tail.is_empty() {
+            return Err(format!(
+                "`{}` was given content twice — named `content=` and the trailing \
+                 `{tail}`; use one or the other",
+                iri.as_str()
+            ));
+        }
+        if verb == Verb::Sink && (content_named || !tail.is_empty()) && self.stdin_may_offer() {
+            let piped = self.piped_input.borrow_mut().take();
+            if piped
+                .and_then(|input| input.read("content"))
+                .is_some_and(|bytes| !bytes.is_empty())
+            {
                 return Err(format!(
-                    "`{}` was given content twice — named `content=` and the trailing \
-                     `{tail}`; use one or the other",
+                    "`{}` was given content twice — command-line content and piped input; use one or the other",
                     iri.as_str()
                 ));
             }
+        }
+        if content_named {
             return Ok(RoutedRequest {
                 request,
                 contract: needs_contract.then_some(description),
@@ -3383,16 +3412,26 @@ pub(crate) fn looks_like_argument_name(key: &str) -> bool {
 /// The refusal for `word`, whose `key` names no argument `target` declares: what it does
 /// declare, and how to send the word as text instead (name the argument it should fill).
 fn undeclared_argument(target: &str, declared: &[String], key: &str, word: &str) -> String {
+    undeclared_argument_with_fill(target, declared, key, word, None)
+}
+
+fn undeclared_argument_with_fill(
+    target: &str,
+    declared: &[String],
+    key: &str,
+    word: &str,
+    fill: Option<&str>,
+) -> String {
     let names = if declared.is_empty() {
         "it declares no arguments".to_string()
     } else {
         let names: Vec<String> = declared.iter().map(|name| format!("`{name}`")).collect();
         format!("its arguments: {}", names.join(", "))
     };
-    let fill = match declared {
+    let fill = fill.unwrap_or_else(|| match declared {
         [only] => only.as_str(),
         _ => "<argument>",
-    };
+    });
     let text = word.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "`{target}` declares no argument `{key}` ({names}). To send `{word}` as text, name \
@@ -5228,7 +5267,7 @@ mod tests {
         ));
     }
 
-    /// The deferred reader must not run unless a content-less `sink` asks.
+    /// A deferred reader runs when a sink needs to detect a second body.
     ///
     /// The regression: the CLI read stdin to EOF BEFORE running any command, which blocks
     /// forever when stdin is a non-TTY that never closes (an inherited pipe from an editor,
@@ -5268,16 +5307,13 @@ mod tests {
             b"deferred".to_vec()
         });
 
-        // A `sink` WITH content never touches the pipe...
-        assert_eq!(run(&engine, "sink urn:echo typed"), "stored:typed");
-        assert!(
-            !read.get(),
-            "nothing asked for stdin yet — reading it here is the hang"
-        );
-
-        // ...and only a content-less one does.
+        // The sink must inspect stdin to detect two bodies before writing.
+        assert!(output(engine.eval("sink urn:echo typed"))
+            .unwrap_err()
+            .contains("content twice"));
+        assert!(read.get());
+        engine.set_piped_input_with(|| b"deferred".to_vec());
         assert_eq!(run(&engine, "sink urn:echo"), "stored:deferred");
-        assert!(read.get(), "the sink asked, so the read happened");
     }
 
     #[test]
@@ -5310,10 +5346,11 @@ mod tests {
         assert_eq!(run(&engine, "sink urn:echo"), "stored:s3cr3t");
         // Consumed after one write: a second content-less sink gets nothing.
         assert_eq!(run(&engine, "sink urn:echo"), "stored:");
-        // An explicit command-line content is used verbatim and does NOT touch the pipe.
+        // A second body is refused instead of silently discarding the pipe.
         engine.set_piped_input(b"piped".to_vec());
-        assert_eq!(run(&engine, "sink urn:echo typed"), "stored:typed");
-        assert_eq!(run(&engine, "sink urn:echo"), "stored:piped");
+        assert!(output(engine.eval("sink urn:echo typed"))
+            .unwrap_err()
+            .contains("content twice"));
     }
 
     /// A `graph-select`-shaped read: `graph` and `query` REQUIRED, `bindings` optional —
@@ -6098,6 +6135,13 @@ mod tests {
             "remember the milk"
         );
 
+        engine.set_piped_input(b"x".to_vec());
+        let err = output(engine.eval("sink urn:file:notes.txt bogus=1")).unwrap_err();
+        assert!(err.contains("content=\"bogus=1\""), "{err}");
+        assert_eq!(
+            output(engine.eval("source urn:file:notes.txt")).unwrap(),
+            "remember the milk"
+        );
         // Narrow the session to read-only on the root: reads still work, but the
         // capability-gated endpoint refuses the write — exactly like a read it
         // doesn't authorise.
@@ -6115,6 +6159,87 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sink_refuses_undeclared_named_word() {
+        let engine = write_engine();
+        engine.set_piped_input(b"x".to_vec());
+        let err = output(engine.eval("sink urn:test:write bogus=1")).unwrap_err();
+        assert!(err.contains("declares no argument `bogus`"), "{err}");
+        assert!(err.ends_with("content=\"bogus=1\""), "{err}");
+        let err =
+            output(engine.eval(r#"sink urn:test:write url=x bogus="two words""#)).unwrap_err();
+        assert!(err.ends_with(r#"content="bogus=\"two words\"""#), "{err}");
+    }
+
+    #[test]
+    fn sink_refuses_two_bodies_only_when_stdin_is_nonempty() {
+        for command in [
+            "sink urn:test:write hello",
+            "sink urn:test:write content=hello",
+        ] {
+            let engine = write_engine();
+            engine.set_piped_input(b"x".to_vec());
+            assert!(output(engine.eval(command))
+                .unwrap_err()
+                .contains("content twice"));
+            engine.set_piped_input(Vec::new());
+            assert!(output(engine.eval(command)).is_ok());
+        }
+    }
+
+    #[test]
+    fn sink_preserves_text_and_open_or_unreadable_contracts() {
+        let engine = write_engine();
+        for (input, expected) in [
+            ("2+2=4", "2+2=4"),
+            ("hello a=b", "hello a=b"),
+            ("content=\"a=b\"", "a=b"),
+        ] {
+            assert_eq!(
+                output(engine.eval(&format!("sink urn:test:write {input}"))).unwrap(),
+                format!("Sink url= content={expected}")
+            );
+        }
+        let endpoint = FnEndpoint::new("echo", |inv: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                format!(
+                    "{}:{}",
+                    inv.inline_str("bogus").unwrap_or("-"),
+                    inv.inline_str("content").unwrap_or("-")
+                )
+                .into_bytes(),
+            ))
+        });
+        let engine = Engine::new(Kernel::new(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:test:echo"), endpoint),
+        )));
+        assert_eq!(
+            output(engine.eval("sink urn:test:echo bogus=1")).unwrap(),
+            "-:bogus=1"
+        );
+        let endpoint = FnEndpoint::new("open", |inv: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                inv.inline_str("bogus").unwrap_or("-").as_bytes().to_vec(),
+            ))
+        })
+        .with_description(
+            Description::new("open")
+                .verb(Verb::Sink)
+                .input(ArgSpec::new("content").optional())
+                .open_arguments("extra names"),
+        );
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(EndpointSpace::new().bind(Exact::new("urn:test:open"), endpoint)),
+            Arc::new(JsonRenderer),
+        ));
+        assert_eq!(
+            output(engine.eval("sink urn:test:open bogus=1")).unwrap(),
+            "1"
+        );
     }
 
     #[test]
@@ -8011,8 +8136,6 @@ mod tests {
         // escapes inside the quoted value
         let (_, value, _) = take_named_arg("title=\"say \\\"hi\\\"\" x", &declared).unwrap();
         assert_eq!(value, "say \"hi\"");
-        // an undeclared key is content, not an argument
-        assert!(take_named_arg("nope=1 x", &declared).is_none());
         // an unterminated quote falls through to content
         assert!(take_named_arg("title=\"oops", &declared).is_none());
     }

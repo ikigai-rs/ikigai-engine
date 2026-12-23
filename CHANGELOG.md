@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Upgrade
+
+A `sink` with a readable, closed contract now refuses an undeclared leading `name=value` word instead of writing it as text. For example, change `sink urn:file:note a=b` to `sink urn:file:note content="a=b"`. A command-line body together with nonempty piped input is also refused; supply one body. Checking a deferred stdin for a second body can invoke its reader. Nothing persisted changes.
+
 ## 0.8.1
 
 Frontends can evaluate background reads without adding them to an open Lisp buffer using the new `Session::eval_background` and `Session::eval_background_async` methods.

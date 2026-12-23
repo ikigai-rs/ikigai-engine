@@ -149,7 +149,7 @@ keybindings); on a target with no config directory it reports defaults.
 ## What a Sink endpoint receives
 
 `sink <iri>` with nothing after the target sends `content=""`: the argument is present and
-empty, not absent. The same goes for `sink <iri> key=value` with no remainder, `sink <iri> ""`,
+empty, not absent. The same goes for `sink <iri> key=value` with a declared key and no remainder, `sink <iri> ""`,
 `sink <iri> content=`, and a `sink` stage that nothing flows into or whose upstream produced
 nothing. Only a batch's idle stdin (a `-c` run whose piped stdin never offered a byte, see
 `Engine::set_piped_input_polled`) sends no `content` at all, and only to the one `sink` that
