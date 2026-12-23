@@ -96,8 +96,8 @@ fn delete_with_a_named_tuple_still_takes_that_tuple() {
     assert_eq!(inbox(&k), vec![other]);
 }
 
-/// The engine sends `content` (empty) on EVERY delete, so an empty one must still be the
-/// no-selector work-queue pop, not a refusal and not a take of a tuple named "".
+/// A bare delete omits `content`. Engines through 0.8.1 sent an empty value,
+/// which must still mean "not given".
 #[test]
 fn a_bare_delete_is_still_a_work_queue_pop() {
     let root = scratch("take-bare");
@@ -109,6 +109,21 @@ fn a_bare_delete_is_still_a_work_queue_pop() {
         inbox(&k),
         vec![named],
         "the first in id order ({other}) was popped"
+    );
+}
+
+#[test]
+fn empty_content_from_older_engines_still_pops_the_first_tuple() {
+    let root = scratch("take-empty");
+    let k = kernel(&root);
+    let (last, first, _) = two_tuples(&k);
+    let request = Request::new(Verb::Delete, iri("urn:space:q"))
+        .with_arg("content", ArgRef::Inline(Vec::new()));
+    block_on(k.issue(request, &all())).unwrap();
+    assert_eq!(
+        inbox(&k),
+        vec![last],
+        "the first tuple ({first}) was popped"
     );
 }
 

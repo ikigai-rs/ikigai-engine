@@ -1209,9 +1209,9 @@ fn quarantine(root: &Root, space: &str, id: &str, claimed: &Rel, unfit: Unfit) -
 /// a value piped into a delete, both arrive as `content` (the field guide's pipeline rule for
 /// Sink and Delete). Before this, take neither declared nor read it, so that request fell
 /// through to the no-selector pop and consumed the FIRST tuple in id order instead of the one
-/// named (audit round 5, ledger #877). An engine `delete` ALWAYS carries `content`, empty when
-/// nothing followed the IRI, so empty (or only whitespace) means "not given", and surrounding
-/// whitespace is trimmed because a piped value keeps its trailing newline. Both forms naming
+/// named (audit round 5, ledger #877). Engines through 0.8.1 sent empty `content` on a bare
+/// `delete`, so empty (or only whitespace) must still mean "not given". Surrounding whitespace
+/// is trimmed because a piped value keeps its trailing newline. Both forms naming
 /// DIFFERENT tuples is refused rather than resolved by picking one.
 fn take_id<'a>(inv: &'a Invocation<'_>) -> Result<Option<&'a str>> {
     let named = inv.optional_str("tuple")?;

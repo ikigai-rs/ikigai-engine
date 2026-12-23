@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.2
+
+A bare `delete` now works with endpoints that reject undeclared arguments.
+
+### Upgrade
+
+A `delete` with nothing after the target and no piped value no longer sends empty `content`.
+An endpoint that requires `content` on Delete now reports it missing. To send an empty value
+on purpose, write `content=""` where the target declares it. Nothing persisted changes.
+
 ## 0.8.1
 
 Frontends can evaluate background reads without adding them to an open Lisp buffer using the new `Session::eval_background` and `Session::eval_background_async` methods.

@@ -304,7 +304,7 @@ stdin (an `ikigai -c` batch whose stdin is not a terminal):
   `content`, or a `source` stage with no value and exactly one REQUIRED argument unfilled.
   The read waits 2s for a first byte, then goes without it and says so on stderr, so a pipe
   nobody writes (a supervisor's, an agent's) costs 2s. `< /dev/null` answers at once: an
-  empty body for a `sink`, no value for a `source`.
+  empty body for a `sink`, no value for a `delete` or `source`.
 
 try:
   source urn:iki:fn:toUpper resource-oriented computing
@@ -2082,8 +2082,9 @@ impl Engine {
     /// so whitespace and quotes survive) becomes the `content` argument. This keeps
     /// `sink urn:file:notes.txt remember   the milk` byte-exact when there are no
     /// named args, while letting `sink urn:http:post url=https://… the body` name the
-    /// URL and still pass an arbitrary body. The contract is only consulted when the
-    /// first word looks like `key=value`, so a plain content write needs no lookup.
+    /// URL and still pass an arbitrary body. With an empty remainder, Delete omits
+    /// `content` unless explicitly named or supplied by nonempty stdin. We consult the
+    /// contract for a leading `key=value` or to check whether Delete takes stdin.
     ///
     /// ⚠ `content` is itself a declared argument of most sinks, so `content="…"` names
     /// the body directly — which is the way to send a *structured* body, since the
@@ -2184,8 +2185,8 @@ impl Engine {
             // costs nothing (the ledger #1088 hazard).
             let piped = self.piped_input.borrow_mut().take();
             match piped.and_then(|piped| piped.read("content")) {
-                Some(bytes) => bytes,
-                None => {
+                Some(bytes) if !bytes.is_empty() => bytes,
+                _ => {
                     return Ok(RoutedRequest {
                         request,
                         contract: needs_contract.then_some(description),
@@ -5911,6 +5912,10 @@ mod tests {
 
     /// The kernel behind [`delete_probe_engine`].
     fn delete_probe_kernel() -> Kernel {
+        Kernel::with_meta_renderer(Arc::new(delete_probe_space()), Arc::new(JsonRenderer))
+    }
+
+    fn delete_probe_space() -> EndpointSpace {
         use ikigai_core::ActionSpec;
         let probe = |id: &'static str| {
             FnEndpoint::new(id, |inv: &Invocation<'_>| {
@@ -5936,31 +5941,66 @@ mod tests {
                 .verb(Verb::Delete)
                 .input(ArgSpec::new("item").summary("the item")),
         );
-        Kernel::with_meta_renderer(
-            Arc::new(
-                EndpointSpace::new()
-                    .bind(Exact::new("urn:claim"), claim)
-                    .bind(Exact::new("urn:plain"), plain),
-            ),
+        EndpointSpace::new()
+            .bind(Exact::new("urn:claim"), claim)
+            .bind(Exact::new("urn:plain"), plain)
+    }
+
+    #[test]
+    fn bare_delete_without_meta_omits_content_even_with_stdin() {
+        let engine = Engine::new(Kernel::new(Arc::new(delete_probe_space())));
+        let delete = || output(engine.eval("delete urn:claim")).unwrap();
+        assert_eq!(delete(), "no-content");
+        engine.set_piped_input(b"note".to_vec());
+        assert_eq!(delete(), "no-content");
+        assert_eq!(
+            output(engine.eval("sink urn:plain")).unwrap(),
+            "content:note"
+        );
+    }
+
+    #[test]
+    fn delete_preserves_explicit_empty_content() {
+        let engine = delete_probe_engine();
+        assert_eq!(
+            output(engine.eval(r#"delete urn:claim content="""#)).unwrap(),
+            "content:"
+        );
+    }
+
+    #[test]
+    fn delete_missing_required_content_names_the_argument_and_how_to_supply_it() {
+        let endpoint = FnEndpoint::new("unlink", |inv: &Invocation<'_>| {
+            inv.inline_str("content")?;
+            Ok(Representation::new(ReprType::new("text/plain"), Vec::new()))
+        })
+        .with_description(
+            Description::new("unlink")
+                .verb(Verb::Delete)
+                .input(ArgSpec::new("content").summary("the object item")),
+        );
+        let space = EndpointSpace::new().bind(Exact::new("urn:unlink"), endpoint);
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(space),
             Arc::new(JsonRenderer),
-        )
+        ));
+        let err = output(engine.eval("delete urn:unlink")).unwrap_err();
+        assert_eq!(
+            err,
+            "missing required argument `content`\n       \
+             `content`: the object item\n       \
+             pipe a value in or pass content=…"
+        );
     }
 
     #[test]
     fn bare_delete_omits_content() {
         let engine = delete_probe_engine();
-        let Action::Output(entry) = engine.eval("delete urn:plain") else {
-            panic!("expected output");
-        };
-        assert_eq!(entry.result.unwrap(), "no-content");
-        let Action::Output(entry) = engine.eval("delete urn:claim") else {
-            panic!("expected output");
-        };
-        assert_eq!(entry.result.unwrap(), "no-content");
-        let Action::Output(entry) = engine.eval("sink urn:plain") else {
-            panic!("expected output");
-        };
-        assert_eq!(entry.result.unwrap(), "content:");
+        let run = |line| output(engine.eval(line)).unwrap();
+        assert_eq!(run("delete urn:plain"), "no-content");
+        assert_eq!(run("delete urn:claim"), "no-content");
+        assert_eq!(run("delete urn:claim item=7"), "no-content");
+        assert_eq!(run("sink urn:plain"), "content:");
     }
 
     /// ledger #1230: `printf note | ikigai -c "delete urn:iki:ledger:claim item=N"` sent the
@@ -5975,6 +6015,9 @@ mod tests {
             Action::Output(entry) => entry.result.unwrap(),
             _ => panic!("expected Action::Output"),
         };
+        engine.set_piped_input_polled(|| Some(Vec::new()));
+        assert_eq!(run("delete urn:claim item=7"), "no-content", "empty stdin");
+
         engine.set_piped_input(b"released: done".to_vec());
         assert_eq!(run("delete urn:claim item=7"), "content:released: done");
         assert_eq!(
