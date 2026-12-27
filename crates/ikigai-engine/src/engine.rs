@@ -233,6 +233,8 @@ commands:
                              each k=v the resource does not take is a plan parameter
                              (`run`, its old name, still works this release and says so)
   sink <iri> [k=v …] <content>  SINK into a resource: leading k=v name declared args, the rest is content
+                               A closed contract refuses an undeclared leading name=value.
+                               To write a=b as text, use content=\"a=b\".
   source a | sink <iri> [k=v …]  pipeline write-terminal: store the piped value as the sink's content
   delete <iri> [k=v …]       DELETE a resource (the delete verb)
   exists <iri> [k=v …]       EXISTS: ask whether a resource is there, without reading it
@@ -806,8 +808,8 @@ impl Engine {
         self.scope.borrow().clone()
     }
 
-    /// Provide a one-shot piped-stdin payload LAZILY: `read` runs when a command needs
-    /// the input, including when a sink checks for a second body.
+    /// Provide a one-shot piped-stdin payload LAZILY: `read` runs only if a content-less
+    /// `sink` actually asks for it.
     ///
     /// The eager version hung. Reading stdin to EOF before running the commands blocks
     /// whenever stdin is a non-TTY that never closes — an inherited pipe from an editor, a
@@ -2077,22 +2079,16 @@ impl Engine {
 
     /// Build a write [`Request`] (`Sink`/`Delete`) for `sink`/`delete`.
     ///
-    /// A leading run of `key=value` words whose key is a *declared* argument of the
-    /// target is routed as named arguments; the **verbatim remainder** (untokenized,
-    /// so whitespace and quotes survive) becomes the `content` argument. This keeps
-    /// `sink urn:file:notes.txt remember   the milk` byte-exact when there are no
-    /// named args, while letting `sink urn:http:post url=https://… the body` name the
-    /// URL and still pass an arbitrary body. With an empty remainder, Delete omits
-    /// `content` unless explicitly named or supplied by nonempty stdin. We consult the
-    /// contract for a leading `key=value` or to check whether Delete takes stdin.
+    /// Route leading `key=value` words as named arguments when declared or when
+    /// the target accepts arbitrary names. On Sink, a readable contract also allows
+    /// `content=` to name the body. A closed contract refuses any other undeclared
+    /// leading argument name. Delete leaves unknown words in the verbatim remainder.
     ///
-    /// ⚠ `content` is itself a declared argument of most sinks, so `content="…"` names
-    /// the body directly — which is the way to send a *structured* body, since the
-    /// remainder is verbatim down to the quote characters — with ONE exception, for `sink`
-    /// only: a remainder that is a single quoted token (`sink <iri> "a note"`) is unquoted by
-    /// the same rules as `content="…"` ([`unquote_whole`]). When `content=` is named the
-    /// remainder fallback is skipped entirely (it would otherwise overwrite it), and a
-    /// remainder alongside `content=` is refused rather than silently resolved.
+    /// The remainder supplies the body, preserving whitespace and quotes except that
+    /// Sink unquotes a single quoted token ([`unquote_whole`]). A remainder alongside
+    /// `content=` would give two bodies and is refused. Only a write without a body
+    /// can take piped input, and Delete must declare `content` to do so. With an
+    /// empty remainder, Delete omits `content` unless named or supplied by nonempty stdin.
     async fn write_request(&self, verb: Verb, rest: &str) -> Result<RoutedRequest, String> {
         let (target, mut tail) = split_first_word(rest);
         if target.is_empty() {
@@ -2125,16 +2121,20 @@ impl Engine {
         let mut request = Request::new(verb, iri.clone());
         let mut content_named = false;
         let mut words: Vec<(&str, String)> = Vec::new();
-        // (Not `is_named_argument`: an undeclared `as=` here has always been content.)
-        let is_named = |key: &str| open || declared.iter().any(|name| name == key);
+        // Writes give `as=` no special meaning. Sink always sends its body as
+        // `content`, even when the readable contract omits that name.
+        let sink_contract = verb == Verb::Sink && description.is_some();
+        let is_named = |key: &str| {
+            open || (sink_contract && key == "content") || declared.iter().any(|name| name == key)
+        };
         while let Some((key, value, after)) = take_named_arg_where(tail, is_named) {
             words.push((key, value));
             tail = after;
         }
-        if verb == Verb::Sink && description.is_some() && !open {
+        if sink_contract && !open {
             let word = split_first_word(tail).0;
             if let Some((key, _)) = word.split_once('=') {
-                if looks_like_argument_name(key) && !declared.iter().any(|name| name == key) {
+                if looks_like_argument_name(key) && !is_named(key) {
                     let word = take_named_arg_where(tail, |_| true)
                         .map(|(_, _, after)| tail[..tail.len() - after.len()].trim_end())
                         .unwrap_or(word);
@@ -2161,26 +2161,14 @@ impl Engine {
         // while `urn:kernel:actions` went on advertising `content` as a named argument.
         // A remainder *alongside* `content=` is two bodies with no rule for choosing
         // between them, so refuse rather than pick one and drop the other.
-        if content_named && !tail.is_empty() {
-            return Err(format!(
-                "`{}` was given content twice — named `content=` and the trailing \
-                 `{tail}`; use one or the other",
-                iri.as_str()
-            ));
-        }
-        if verb == Verb::Sink && (content_named || !tail.is_empty()) && self.stdin_may_offer() {
-            let piped = self.piped_input.borrow_mut().take();
-            if piped
-                .and_then(|input| input.read("content"))
-                .is_some_and(|bytes| !bytes.is_empty())
-            {
+        if content_named {
+            if !tail.is_empty() {
                 return Err(format!(
-                    "`{}` was given content twice — command-line content and piped input; use one or the other",
+                    "`{}` was given content twice — named `content=` and the trailing \
+                     `{tail}`; use one or the other",
                     iri.as_str()
                 ));
             }
-        }
-        if content_named {
             return Ok(RoutedRequest {
                 request,
                 contract: needs_contract.then_some(description),
@@ -5278,7 +5266,7 @@ mod tests {
         ));
     }
 
-    /// A deferred reader runs when a sink needs to detect a second body.
+    /// The deferred reader must not run unless a content-less `sink` asks.
     ///
     /// The regression: the CLI read stdin to EOF BEFORE running any command, which blocks
     /// forever when stdin is a non-TTY that never closes (an inherited pipe from an editor,
@@ -5318,13 +5306,16 @@ mod tests {
             b"deferred".to_vec()
         });
 
-        // The sink must inspect stdin to detect two bodies before writing.
-        assert!(output(engine.eval("sink urn:echo typed"))
-            .unwrap_err()
-            .contains("content twice"));
-        assert!(read.get());
-        engine.set_piped_input_with(|| b"deferred".to_vec());
+        // A `sink` WITH content never touches the pipe...
+        assert_eq!(run(&engine, "sink urn:echo typed"), "stored:typed");
+        assert!(
+            !read.get(),
+            "nothing asked for stdin yet — reading it here is the hang"
+        );
+
+        // ...and only a content-less one does.
         assert_eq!(run(&engine, "sink urn:echo"), "stored:deferred");
+        assert!(read.get(), "the sink asked, so the read happened");
     }
 
     #[test]
@@ -5357,11 +5348,10 @@ mod tests {
         assert_eq!(run(&engine, "sink urn:echo"), "stored:s3cr3t");
         // Consumed after one write: a second content-less sink gets nothing.
         assert_eq!(run(&engine, "sink urn:echo"), "stored:");
-        // A second body is refused instead of silently discarding the pipe.
+        // An explicit command-line content is used verbatim and does NOT touch the pipe.
         engine.set_piped_input(b"piped".to_vec());
-        assert!(output(engine.eval("sink urn:echo typed"))
-            .unwrap_err()
-            .contains("content twice"));
+        assert_eq!(run(&engine, "sink urn:echo typed"), "stored:typed");
+        assert_eq!(run(&engine, "sink urn:echo"), "stored:piped");
     }
 
     /// A `graph-select`-shaped read: `graph` and `query` REQUIRED, `bindings` optional —
@@ -6231,6 +6221,49 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    fn sink_without_description(stored: &Arc<Mutex<String>>) -> FnEndpoint {
+        let stored = Arc::clone(stored);
+        FnEndpoint::new("store", move |inv: &Invocation<'_>| {
+            *stored.lock().unwrap() = inv.inline_str("content")?.to_owned();
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"stored".to_vec(),
+            ))
+        })
+    }
+
+    #[test]
+    fn sink_leaves_stdin_for_the_next_target() {
+        let a = Arc::default();
+        let b = Arc::default();
+        let space = EndpointSpace::new()
+            .bind(Exact::new("urn:test:a"), sink_without_description(&a))
+            .bind(Exact::new("urn:test:b"), sink_without_description(&b));
+        let engine = Engine::new(Kernel::new(Arc::new(space)));
+        engine.set_piped_input(b"x".to_vec());
+        output(engine.eval("sink urn:test:a text")).unwrap();
+        output(engine.eval("sink urn:test:b")).unwrap();
+        assert_eq!(*a.lock().unwrap(), "text");
+        assert_eq!(*b.lock().unwrap(), "x");
+    }
+
+    #[test]
+    fn sink_advice_works_without_declared_content() {
+        let stored = Arc::default();
+        let space =
+            EndpointSpace::new().bind(Exact::new("urn:test:x"), sink_without_description(&stored));
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(space),
+            Arc::new(JsonRenderer),
+        ));
+        let err = output(engine.eval("sink urn:test:x a=b")).unwrap_err();
+        assert!(err.contains("declares no argument `a`"), "{err}");
+        assert!(err.ends_with(r#"content="a=b""#), "{err}");
+        assert!(stored.lock().unwrap().is_empty());
+        output(engine.eval(r#"sink urn:test:x content="a=b""#)).unwrap();
+        assert_eq!(*stored.lock().unwrap(), "a=b");
+    }
+
     #[test]
     fn sink_refuses_undeclared_named_word() {
         let engine = write_engine();
@@ -6244,25 +6277,11 @@ mod tests {
     }
 
     #[test]
-    fn sink_refuses_two_bodies_only_when_stdin_is_nonempty() {
-        for command in [
-            "sink urn:test:write hello",
-            "sink urn:test:write content=hello",
-        ] {
-            let engine = write_engine();
-            engine.set_piped_input(b"x".to_vec());
-            assert!(output(engine.eval(command))
-                .unwrap_err()
-                .contains("content twice"));
-            engine.set_piped_input(Vec::new());
-            assert!(output(engine.eval(command)).is_ok());
-        }
-    }
-
-    #[test]
     fn sink_preserves_text_and_open_or_unreadable_contracts() {
         let engine = write_engine();
         for (input, expected) in [
+            ("https://example.org/?a=b", "https://example.org/?a=b"),
+            ("urn:x:a=b", "urn:x:a=b"),
             ("2+2=4", "2+2=4"),
             ("hello a=b", "hello a=b"),
             ("content=\"a=b\"", "a=b"),
@@ -6325,7 +6344,7 @@ mod tests {
     #[test]
     fn sink_with_no_named_args_is_all_content() {
         let engine = write_engine();
-        // No leading `key=value` with a declared key → the whole remainder is content.
+        // No leading `key=value` word, so the whole remainder is content.
         assert_eq!(
             output(engine.eval("sink urn:test:write just content here")).unwrap(),
             "Sink url= content=just content here"
@@ -6338,6 +6357,10 @@ mod tests {
         assert_eq!(
             output(engine.eval("delete urn:test:write url=https://h/p")).unwrap(),
             "Delete url=https://h/p content="
+        );
+        assert_eq!(
+            output(engine.eval("delete urn:test:write nope=1")).unwrap(),
+            "Delete url= content=nope=1"
         );
     }
 
@@ -8206,6 +8229,8 @@ mod tests {
         // escapes inside the quoted value
         let (_, value, _) = take_named_arg("title=\"say \\\"hi\\\"\" x", &declared).unwrap();
         assert_eq!(value, "say \"hi\"");
+        // The helper leaves undeclared keys for its caller to handle.
+        assert!(take_named_arg("nope=1 x", &declared).is_none());
         // an unterminated quote falls through to content
         assert!(take_named_arg("title=\"oops", &declared).is_none());
     }

@@ -10,6 +10,11 @@ A `delete` with nothing after the target and no piped value no longer sends empt
 An endpoint that requires `content` on Delete now reports it missing. To send an empty value
 on purpose, write `content=""` where the target declares it. Nothing persisted changes.
 
+A `sink` with a readable, closed contract now refuses a leading `name=value` word
+if the target does not declare that name. To write the word as text, use `content="…"`.
+For example, change `sink urn:file:note a=b` to `sink urn:file:note content="a=b"`.
+The same rule applies to `demo <value>` and `history <value>`.
+
 ## 0.8.1
 
 Frontends can evaluate background reads without adding them to an open Lisp buffer using the new `Session::eval_background` and `Session::eval_background_async` methods.
