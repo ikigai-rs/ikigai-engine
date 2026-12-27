@@ -233,6 +233,8 @@ commands:
                              each k=v the resource does not take is a plan parameter
                              (`run`, its old name, still works this release and says so)
   sink <iri> [k=v …] <content>  SINK into a resource: leading k=v name declared args, the rest is content
+                               A closed contract refuses an undeclared leading name=value.
+                               To write a=b as text, use content=\"a=b\".
   source a | sink <iri> [k=v …]  pipeline write-terminal: store the piped value as the sink's content
   delete <iri> [k=v …]       DELETE a resource (the delete verb)
   exists <iri> [k=v …]       EXISTS: ask whether a resource is there, without reading it
@@ -2077,22 +2079,16 @@ impl Engine {
 
     /// Build a write [`Request`] (`Sink`/`Delete`) for `sink`/`delete`.
     ///
-    /// A leading run of `key=value` words whose key is a *declared* argument of the
-    /// target is routed as named arguments; the **verbatim remainder** (untokenized,
-    /// so whitespace and quotes survive) becomes the `content` argument. This keeps
-    /// `sink urn:file:notes.txt remember   the milk` byte-exact when there are no
-    /// named args, while letting `sink urn:http:post url=https://… the body` name the
-    /// URL and still pass an arbitrary body. With an empty remainder, Delete omits
-    /// `content` unless explicitly named or supplied by nonempty stdin. We consult the
-    /// contract for a leading `key=value` or to check whether Delete takes stdin.
+    /// Route leading `key=value` words as named arguments when declared or when
+    /// the target accepts arbitrary names. On Sink, a readable contract also allows
+    /// `content=` to name the body. A closed contract refuses any other undeclared
+    /// leading argument name. Delete leaves unknown words in the verbatim remainder.
     ///
-    /// ⚠ `content` is itself a declared argument of most sinks, so `content="…"` names
-    /// the body directly — which is the way to send a *structured* body, since the
-    /// remainder is verbatim down to the quote characters — with ONE exception, for `sink`
-    /// only: a remainder that is a single quoted token (`sink <iri> "a note"`) is unquoted by
-    /// the same rules as `content="…"` ([`unquote_whole`]). When `content=` is named the
-    /// remainder fallback is skipped entirely (it would otherwise overwrite it), and a
-    /// remainder alongside `content=` is refused rather than silently resolved.
+    /// The remainder supplies the body, preserving whitespace and quotes except that
+    /// Sink unquotes a single quoted token ([`unquote_whole`]). A remainder alongside
+    /// `content=` would give two bodies and is refused. Only a write without a body
+    /// can take piped input, and Delete must declare `content` to do so. With an
+    /// empty remainder, Delete omits `content` unless named or supplied by nonempty stdin.
     async fn write_request(&self, verb: Verb, rest: &str) -> Result<RoutedRequest, String> {
         let (target, mut tail) = split_first_word(rest);
         if target.is_empty() {
@@ -2125,11 +2121,32 @@ impl Engine {
         let mut request = Request::new(verb, iri.clone());
         let mut content_named = false;
         let mut words: Vec<(&str, String)> = Vec::new();
-        // (Not `is_named_argument`: an undeclared `as=` here has always been content.)
-        let is_named = |key: &str| open || declared.iter().any(|name| name == key);
+        // Writes give `as=` no special meaning. Sink always sends its body as
+        // `content`, even when the readable contract omits that name.
+        let sink_contract = verb == Verb::Sink && description.is_some();
+        let is_named = |key: &str| {
+            open || (sink_contract && key == "content") || declared.iter().any(|name| name == key)
+        };
         while let Some((key, value, after)) = take_named_arg_where(tail, is_named) {
             words.push((key, value));
             tail = after;
+        }
+        if sink_contract && !open {
+            let word = split_first_word(tail).0;
+            if let Some((key, _)) = word.split_once('=') {
+                if looks_like_argument_name(key) && !is_named(key) {
+                    let word = take_named_arg_where(tail, |_| true)
+                        .map(|(_, _, after)| tail[..tail.len() - after.len()].trim_end())
+                        .unwrap_or(word);
+                    return Err(undeclared_argument_with_fill(
+                        iri.as_str(),
+                        &declared,
+                        key,
+                        word,
+                        Some("content"),
+                    ));
+                }
+            }
         }
         // A list argument's repeats join; any other repeat is refused (ledger #387, #1547).
         let pairs: Vec<(&str, &str)> = words.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -3394,16 +3411,26 @@ pub(crate) fn looks_like_argument_name(key: &str) -> bool {
 /// The refusal for `word`, whose `key` names no argument `target` declares: what it does
 /// declare, and how to send the word as text instead (name the argument it should fill).
 fn undeclared_argument(target: &str, declared: &[String], key: &str, word: &str) -> String {
+    undeclared_argument_with_fill(target, declared, key, word, None)
+}
+
+fn undeclared_argument_with_fill(
+    target: &str,
+    declared: &[String],
+    key: &str,
+    word: &str,
+    fill: Option<&str>,
+) -> String {
     let names = if declared.is_empty() {
         "it declares no arguments".to_string()
     } else {
         let names: Vec<String> = declared.iter().map(|name| format!("`{name}`")).collect();
         format!("its arguments: {}", names.join(", "))
     };
-    let fill = match declared {
+    let fill = fill.unwrap_or(match declared {
         [only] => only.as_str(),
         _ => "<argument>",
-    };
+    });
     let text = word.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         "`{target}` declares no argument `{key}` ({names}). To send `{word}` as text, name \
@@ -6168,6 +6195,13 @@ mod tests {
             "remember the milk"
         );
 
+        engine.set_piped_input(b"x".to_vec());
+        let err = output(engine.eval("sink urn:file:notes.txt bogus=1")).unwrap_err();
+        assert!(err.contains("content=\"bogus=1\""), "{err}");
+        assert_eq!(
+            output(engine.eval("source urn:file:notes.txt")).unwrap(),
+            "remember the milk"
+        );
         // Narrow the session to read-only on the root: reads still work, but the
         // capability-gated endpoint refuses the write — exactly like a read it
         // doesn't authorise.
@@ -6187,6 +6221,116 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    fn sink_without_description(stored: &Arc<Mutex<String>>) -> FnEndpoint {
+        let stored = Arc::clone(stored);
+        FnEndpoint::new("store", move |inv: &Invocation<'_>| {
+            *stored.lock().unwrap() = inv.inline_str("content")?.to_owned();
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"stored".to_vec(),
+            ))
+        })
+    }
+
+    #[test]
+    fn sink_leaves_stdin_for_the_next_target() {
+        let a = Arc::default();
+        let b = Arc::default();
+        let space = EndpointSpace::new()
+            .bind(Exact::new("urn:test:a"), sink_without_description(&a))
+            .bind(Exact::new("urn:test:b"), sink_without_description(&b));
+        let engine = Engine::new(Kernel::new(Arc::new(space)));
+        engine.set_piped_input(b"x".to_vec());
+        output(engine.eval("sink urn:test:a text")).unwrap();
+        output(engine.eval("sink urn:test:b")).unwrap();
+        assert_eq!(*a.lock().unwrap(), "text");
+        assert_eq!(*b.lock().unwrap(), "x");
+    }
+
+    #[test]
+    fn sink_advice_works_without_declared_content() {
+        let stored = Arc::default();
+        let space =
+            EndpointSpace::new().bind(Exact::new("urn:test:x"), sink_without_description(&stored));
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(space),
+            Arc::new(JsonRenderer),
+        ));
+        let err = output(engine.eval("sink urn:test:x a=b")).unwrap_err();
+        assert!(err.contains("declares no argument `a`"), "{err}");
+        assert!(err.ends_with(r#"content="a=b""#), "{err}");
+        assert!(stored.lock().unwrap().is_empty());
+        output(engine.eval(r#"sink urn:test:x content="a=b""#)).unwrap();
+        assert_eq!(*stored.lock().unwrap(), "a=b");
+    }
+
+    #[test]
+    fn sink_refuses_undeclared_named_word() {
+        let engine = write_engine();
+        engine.set_piped_input(b"x".to_vec());
+        let err = output(engine.eval("sink urn:test:write bogus=1")).unwrap_err();
+        assert!(err.contains("declares no argument `bogus`"), "{err}");
+        assert!(err.ends_with("content=\"bogus=1\""), "{err}");
+        let err =
+            output(engine.eval(r#"sink urn:test:write url=x bogus="two words""#)).unwrap_err();
+        assert!(err.ends_with(r#"content="bogus=\"two words\"""#), "{err}");
+    }
+
+    #[test]
+    fn sink_preserves_text_and_open_or_unreadable_contracts() {
+        let engine = write_engine();
+        for (input, expected) in [
+            ("https://example.org/?a=b", "https://example.org/?a=b"),
+            ("urn:x:a=b", "urn:x:a=b"),
+            ("2+2=4", "2+2=4"),
+            ("hello a=b", "hello a=b"),
+            ("content=\"a=b\"", "a=b"),
+        ] {
+            assert_eq!(
+                output(engine.eval(&format!("sink urn:test:write {input}"))).unwrap(),
+                format!("Sink url= content={expected}")
+            );
+        }
+        let endpoint = FnEndpoint::new("echo", |inv: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                format!(
+                    "{}:{}",
+                    inv.inline_str("bogus").unwrap_or("-"),
+                    inv.inline_str("content").unwrap_or("-")
+                )
+                .into_bytes(),
+            ))
+        });
+        let engine = Engine::new(Kernel::new(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:test:echo"), endpoint),
+        )));
+        assert_eq!(
+            output(engine.eval("sink urn:test:echo bogus=1")).unwrap(),
+            "-:bogus=1"
+        );
+        let endpoint = FnEndpoint::new("open", |inv: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                inv.inline_str("bogus").unwrap_or("-").as_bytes().to_vec(),
+            ))
+        })
+        .with_description(
+            Description::new("open")
+                .verb(Verb::Sink)
+                .input(ArgSpec::new("content").optional())
+                .open_arguments("extra names"),
+        );
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(EndpointSpace::new().bind(Exact::new("urn:test:open"), endpoint)),
+            Arc::new(JsonRenderer),
+        ));
+        assert_eq!(
+            output(engine.eval("sink urn:test:open bogus=1")).unwrap(),
+            "1"
+        );
+    }
+
     #[test]
     fn sink_routes_leading_named_args_then_verbatim_content() {
         let engine = write_engine();
@@ -6200,7 +6344,7 @@ mod tests {
     #[test]
     fn sink_with_no_named_args_is_all_content() {
         let engine = write_engine();
-        // No leading `key=value` with a declared key → the whole remainder is content.
+        // No leading `key=value` word, so the whole remainder is content.
         assert_eq!(
             output(engine.eval("sink urn:test:write just content here")).unwrap(),
             "Sink url= content=just content here"
@@ -6213,6 +6357,10 @@ mod tests {
         assert_eq!(
             output(engine.eval("delete urn:test:write url=https://h/p")).unwrap(),
             "Delete url=https://h/p content="
+        );
+        assert_eq!(
+            output(engine.eval("delete urn:test:write nope=1")).unwrap(),
+            "Delete url= content=nope=1"
         );
     }
 
@@ -8081,7 +8229,7 @@ mod tests {
         // escapes inside the quoted value
         let (_, value, _) = take_named_arg("title=\"say \\\"hi\\\"\" x", &declared).unwrap();
         assert_eq!(value, "say \"hi\"");
-        // an undeclared key is content, not an argument
+        // The helper leaves undeclared keys for its caller to handle.
         assert!(take_named_arg("nope=1 x", &declared).is_none());
         // an unterminated quote falls through to content
         assert!(take_named_arg("title=\"oops", &declared).is_none());

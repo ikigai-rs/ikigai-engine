@@ -3,7 +3,7 @@
 //!
 //! A request with arguments gets a NAME, bound in a host's names atom, instead of the kernel
 //! parsing arguments out of IRIs (ledger #2447). Core holds a binding as a
-//! [`TopologyRule`](ikigai_core::TopologyRule) (a named request: [`TopologyRule::named_request`](ikigai_core::TopologyRule::named_request) or
+//! [`TopologyRule`] (a named request: [`TopologyRule::named_request`](ikigai_core::TopologyRule::named_request) or
 //! [`TopologyRule::named_template`](ikigai_core::TopologyRule::named_template)) and declares one in Turtle as an `ik:RewriteRule` with
 //! `ik:fixes`, `ik:verb` and `ik:input`. This module is the form a person writes, one binding
 //! per line, in the same words the REPL's `bind` command takes:
@@ -32,7 +32,7 @@
 //!   plan binding, copying the plan's `ik:input`s, so the name has the plan's closed contract.
 //! - **`#` starts a comment line.** Blank lines are ignored.
 //!
-//! **The order is the table's, not the author's.** Core's [`AliasTable`](ikigai_core::AliasTable) consults its rules
+//! **The order is the table's, not the author's.** Core's [`AliasTable`] consults its rules
 //! most specific first, whatever order they were added in, so a names file is read into that
 //! order and printed in it. Two bindings of one name are refused, never shadowed.
 //!
