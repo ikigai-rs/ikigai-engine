@@ -42,6 +42,7 @@ fn engine() -> Engine {
         Description::new("taken")
             .verb(Verb::Source)
             .verb(Verb::Meta)
+            .input(ArgSpec::new("in").optional())
             .output("text/plain"),
     );
     let space = EndpointSpace::new()
