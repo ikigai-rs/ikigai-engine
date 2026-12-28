@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+The engine now refuses a piped or positional value when the target declares a closed
+Source action with no inputs. For example, `source urn:test:fixed hello` now reports
+“urn:test:fixed takes no value.” Call the target without the value or choose one that
+accepts it. If the engine cannot read the contract, it still sends the value to `in`
+and reports that the contract was unavailable.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

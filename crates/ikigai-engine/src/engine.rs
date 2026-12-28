@@ -3299,7 +3299,14 @@ pub(crate) fn route_value_name(
         .collect();
     match remaining.as_slice() {
         [name] => Ok((*name).to_string()),
-        [] if source_inputs(description).is_empty() => Ok("in".to_string()),
+        // Only a declared, closed Source rules out a value. An open set accepts
+        // `in`, and an undeclared Source makes no promise about what it accepts.
+        [] if source_inputs(description).is_empty() => match action {
+            Some(action) if !matches!(action.arguments, ikigai_core::Arguments::Open(_)) => {
+                Err(format!("{} takes no value.", iri.as_str()))
+            }
+            _ => Ok("in".to_string()),
+        },
         [] if declared.is_empty() => Err(format!(
             "`{}` takes no by-value argument — its parameter is captured from the \
              identifier, so put the value in the IRI",
@@ -8662,6 +8669,12 @@ mod tests {
             "{shown}"
         );
 
+        assert_eq!(
+            output(engine.eval("source urn:test:echo-in hello | urn:test:echo-in")).unwrap(),
+            "hello"
+        );
+        assert_eq!(engine.last_contract_notes(), notes);
+
         // The notes describe ONE line: the next line starts clean.
         engine.eval("cap");
         assert!(engine.last_contract_notes().is_empty());
@@ -9338,19 +9351,92 @@ mod tests {
         assert!(declared_arguments(None).is_empty());
     }
 
+    #[test]
+    fn a_source_with_no_inputs_refuses_piped_and_positional_values() {
+        let fixed = FnEndpoint::new("fixed", |_: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b"fixed".to_vec(),
+            ))
+        })
+        .with_description(Description::new("fixed").verb(Verb::Source));
+        let space = EndpointSpace::new()
+            .bind(Exact::new("urn:test:fixed"), fixed)
+            .bind(Exact::new("urn:test:upper"), builtins::to_upper());
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(space),
+            Arc::new(JsonRenderer),
+        ));
+        assert_eq!(
+            output(engine.eval("source urn:test:fixed")).unwrap(),
+            "fixed"
+        );
+        for line in [
+            "source urn:test:upper hello | urn:test:fixed",
+            "source urn:test:fixed hello",
+        ] {
+            assert_eq!(
+                output(engine.eval(line)),
+                Err("urn:test:fixed takes no value.".to_string()),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn piped_and_positional_values_reach_one_input_or_fall_back_to_in() {
+        for (description, name) in [
+            (
+                Description::new("echo")
+                    .verb(Verb::Source)
+                    .input(ArgSpec::new("text")),
+                "text",
+            ),
+            (
+                Description::new("echo")
+                    .verb(Verb::Source)
+                    .open_arguments("any name"),
+                "in",
+            ),
+            (Description::new("echo"), "in"),
+        ] {
+            let echo = FnEndpoint::new("echo", move |inv: &Invocation<'_>| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    inv.inline_str(name).unwrap().as_bytes().to_vec(),
+                ))
+            })
+            .with_description(description);
+            let space = EndpointSpace::new()
+                .bind(Exact::new("urn:test:echo"), echo)
+                .bind(Exact::new("urn:test:upper"), builtins::to_upper());
+            let engine = Engine::new(Kernel::with_meta_renderer(
+                Arc::new(space),
+                Arc::new(JsonRenderer),
+            ));
+            for line in [
+                "source urn:test:upper hello | urn:test:echo",
+                "source urn:test:echo HELLO",
+            ] {
+                assert_eq!(output(engine.eval(line)).unwrap(), "HELLO", "{line}");
+                assert!(engine.last_contract_notes().is_empty());
+            }
+        }
+    }
+
     /// ledger #1296: a by-value input reaching a `source` stage routes among the SOURCE
     /// action's arguments only, never onto another verb's.
     #[test]
     fn a_source_value_routes_among_the_source_actions_arguments_only() {
         use ikigai_core::{ActionSpec, Verb};
         let iri = Iri::parse("urn:test:x").unwrap();
-        // (1) Source declares nothing, Sink declares `content`: the conventional `in`.
+        // (1) Source declares nothing, Sink declares `content`: refuse the value.
         let sink_only = Description::new("x")
             .action(ActionSpec::new(Verb::Source))
             .action(ActionSpec::new(Verb::Sink).input(ArgSpec::new("content")));
         assert_eq!(
             route_value_name(&iri, Some(&sink_only), &[]),
-            Ok("in".to_string())
+            Err("urn:test:x takes no value.".to_string())
         );
         // (2) Source's one argument `q` is named; Sink's `content` is not a place to go.
         let named = Description::new("x")
