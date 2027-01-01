@@ -18,6 +18,14 @@ unchanged.
 
 Scripts now keep lines beginning with `#` inside `:lisp` blocks, so Lisp booleans,
 characters and vectors reach the evaluator. `#` comments still work outside blocks.
+Stored scripts invoked by `script` now run without changing an open interactive Lisp
+buffer. Their own `:lisp` through `:end` blocks evaluate as a single program, and
+unmatched block delimiters report the script and line.
+
+In a stored script only `:end` closes a block, as in a script file: a blank line inside one
+is ignored. A stored script that ended its block with a blank line is now refused, naming
+the line that opened it; add `:end`. A script's answer no longer starts with the prompt's
+"lisp mode" line.
 
 ## 0.8.2
 
