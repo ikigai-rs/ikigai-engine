@@ -449,3 +449,13 @@ fn a_script_that_runs_itself_is_stopped() {
         _ => panic!("expected output"),
     }
 }
+
+#[test]
+fn blank_line_in_lisp_block_keeps_hash_source() {
+    let script = ikigai_engine::Script::parse(":lisp\n(if\n\n#t\n1 2)\n:end\n").unwrap();
+    let lines = script.bind(&args(&[])).unwrap();
+    assert!(lines.iter().any(|(_, line)| line == "#t"));
+    let (engine, _) = engine();
+    let run = engine.run_script(":lisp\n(if\n\n#t\n1 2)\n:end\n", &args(&[]));
+    assert_eq!(answers(&run), vec![(6, Ok("1".to_string()))]);
+}
