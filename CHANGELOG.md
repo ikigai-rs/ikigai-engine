@@ -29,6 +29,20 @@ silence. A mount given its transport's deadline (`MountedRemote::call_deadline`)
 the time left when the run has none, so the peer stops by the time this side stops waiting. A
 run with its own deadline keeps it. Wire v9; older peers answer as before.
 
+Callers with no principal share one count per request, and a mount's contract read and its
+listing count under root, so every caller's describe of one name shares one count. A
+`--prefer` mount answers a read refused by the bound from the local copy, as it does any
+`retry-after`. A listing refused by the bound refuses every new listing through that mount
+until those in flight have ended, so a loop of listings over the real doors (which list twice
+per lap) stays small. A forward is not sent after its peer answered the contract read with
+`retry-after`: that answer is returned. A forward whose contract read the bound refused, and
+which holds a reference, is refused with the same `retry-after` rather than sent without its
+contract (the reference could go as the document's content where the peer wants its name).
+The placeholder contract of a name whose contract could not be read, and the
+`mount-unavailable` row, are never kept by the kernel, so a burst that reached the bound, or a
+peer silent once, leaves no short tool list behind. The stderr line for a refused describe no
+longer gives advice about a Meta renderer.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

@@ -13,17 +13,20 @@
     reason = "a native-only test: it bounds how long a loop runs on the wall clock, across threads"
 )]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, Capability, Description, EndpointSpace, Error, Exact, FixedClock, FnEndpoint, Iri,
-    IssueContext, Kernel, MetaRenderer, ReprType, Representation, Request, SpaceEntry, Time, Verb,
+    ArgRef, Capability, Clock, Description, Endpoint, EndpointSpace, Error, Exact, Fallback,
+    FixedClock, FnEndpoint, Invocation, Iri, IssueContext, Kernel, MetaRenderer, ReprType,
+    Representation, Request, Resolution, Scope, Space, SpaceEntry, Time, Verb,
 };
-use ikigai_resolve::{CacheStatus, MountedRemote, Resolver, RunContext, FORWARDS_PER_REQUEST};
+use ikigai_resolve::{
+    scoped_entries, CacheStatus, MountedRemote, Resolver, RunContext, FORWARDS_PER_REQUEST,
+};
 
 /// A JSON face for `Meta`, which is what a mount reads its peer's contract from.
 struct JsonMeta;
@@ -48,6 +51,12 @@ struct Wire {
     peer: OnceLock<Arc<Kernel>>,
     /// The verb and run of every call, in order.
     runs: Mutex<Vec<(Verb, RunContext)>>,
+    /// How long each call and each listing takes on the peer's side, in milliseconds.
+    delay: AtomicU64,
+    /// Answer a listing as the real doors do, with [`scoped_entries`] (which lists twice).
+    scoped: bool,
+    /// How many listings were asked of the peer.
+    listings: AtomicUsize,
 }
 
 impl Wire {
@@ -63,6 +72,14 @@ impl Wire {
 
     fn peer(&self) -> Arc<Kernel> {
         Arc::clone(self.peer.get().expect("connected"))
+    }
+
+    fn delay(&self) -> Duration {
+        Duration::from_millis(self.delay.load(Ordering::SeqCst))
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        self.delay.store(delay.as_millis() as u64, Ordering::SeqCst);
     }
 
     fn runs(&self) -> Vec<(Verb, RunContext)> {
@@ -92,9 +109,13 @@ impl Resolver for Wire {
         self.runs.lock().unwrap().push((request.verb, *run));
         let peer = self.peer();
         let capability = capability.clone();
-        thread::spawn(move || Resolver::issue_as(&*peer, request, &capability))
-            .join()
-            .expect("the peer's call thread")
+        let delay = self.delay();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            Resolver::issue_as(&*peer, request, &capability)
+        })
+        .join()
+        .expect("the peer's call thread")
     }
 
     fn is_cached(&self, _request: &Request, _capability: &Capability) -> bool {
@@ -102,10 +123,19 @@ impl Resolver for Wire {
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
         let peer = self.peer();
-        thread::spawn(move || Kernel::entries(&peer))
-            .join()
-            .expect("the peer's listing thread")
+        let (delay, scoped) = (self.delay(), self.scoped);
+        thread::spawn(move || {
+            thread::sleep(delay);
+            if scoped {
+                Some(scoped_entries(&peer, &Capability::root()))
+            } else {
+                Kernel::entries(&peer)
+            }
+        })
+        .join()
+        .expect("the peer's listing thread")
     }
 }
 
@@ -131,8 +161,20 @@ fn assert_refused_by_the_bound(answer: Result<Representation, Error>, target: &s
 
 /// Two kernels, each overriding `urn:shared:` to the other (section 1 of the mount design).
 fn two_hosts_mounting_each_other() -> (Arc<Kernel>, Arc<Kernel>) {
-    let to_b = Arc::new(Wire::default());
-    let to_a = Arc::new(Wire::default());
+    let (a, b, _, _) = two_hosts_over(false);
+    (a, b)
+}
+
+/// [`two_hosts_mounting_each_other`], with the two wires (to `b`, to `a`), each answering a
+/// listing with [`scoped_entries`] when `scoped`.
+fn two_hosts_over(scoped: bool) -> (Arc<Kernel>, Arc<Kernel>, Arc<Wire>, Arc<Wire>) {
+    let wire = || {
+        Arc::new(Wire {
+            scoped,
+            ..Wire::default()
+        })
+    };
+    let (to_b, to_a) = (wire(), wire());
     let a = Arc::new(Kernel::with_meta_renderer(
         Arc::new(MountedRemote::overriding(
             to_b.clone(),
@@ -151,7 +193,7 @@ fn two_hosts_mounting_each_other() -> (Arc<Kernel>, Arc<Kernel>) {
     ));
     to_b.connect(Arc::clone(&b));
     to_a.connect(Arc::clone(&a));
-    (a, b)
+    (a, b, to_b, to_a)
 }
 
 /// Run `call` on a thread and fail if it takes longer than a second.
@@ -170,7 +212,7 @@ fn within_a_second<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Sen
 
 #[test]
 fn a_source_of_a_looping_name_ends_with_the_refusal_within_a_second() {
-    let (a, _b) = two_hosts_mounting_each_other();
+    let (a, _b, to_b, to_a) = two_hosts_over(false);
     let answer = within_a_second("source", move || {
         block_on(Kernel::issue(
             &a,
@@ -179,6 +221,10 @@ fn a_source_of_a_looping_name_ends_with_the_refusal_within_a_second() {
         ))
     });
     assert_refused_by_the_bound(answer, "urn:shared:x", "source");
+    // A peer's "not now" to the describe ends that hop: no forward follows it. Without that,
+    // each of the eight places on each side fans out again and this took 322 forwards.
+    let forwards = to_b.runs().len() + to_a.runs().len();
+    assert!(forwards <= 40, "{forwards} forwards for one looping source");
 }
 
 #[test]
@@ -576,4 +622,372 @@ fn an_older_peer_answers_with_the_deadline_and_the_bound_in_place() {
     assert_eq!(answer.bytes, b"quick");
     let meta = Request::new(Verb::Meta, Iri::parse("urn:far:quick").unwrap());
     block_on(Kernel::issue(&local, meta, &Capability::root())).expect("and describes");
+}
+
+// ---- A listing over the real doors' scoped listing -------------------------------------------
+
+#[test]
+fn a_list_through_two_mounts_that_list_by_scope_ends_within_a_second_in_few_forwards() {
+    let (a, _b, to_b, to_a) = two_hosts_over(true);
+    let rows = within_a_second("scoped list", move || Kernel::entries(&a))
+        .expect("the mount says what it could not list");
+    assert!(
+        rows.iter()
+            .any(|row| row.pattern == "urn:shared:ikigai:mount-unavailable"),
+        "a row names the unlisted mount: {rows:?}"
+    );
+    // `scoped_entries` lists twice per lap, so without a mount refusing new listings once
+    // one was refused the count doubles at every lap.
+    let listings = to_b.listings.load(Ordering::SeqCst) + to_a.listings.load(Ordering::SeqCst);
+    assert!(listings <= 48, "{listings} listings forwarded for one list");
+}
+
+// ---- A refused answer is not kept ------------------------------------------------------------
+
+/// A mount whose every call and listing takes `delay`, over a peer binding `urn:quick`.
+fn a_mount_taking(delay: Duration) -> (Arc<Wire>, Arc<Kernel>) {
+    let (peer, _) = a_slow_peer();
+    let wire = Arc::new(Wire::default());
+    wire.set_delay(delay);
+    wire.connect(peer.wire.peer());
+    let local = Arc::new(Kernel::with_meta_renderer(
+        Arc::new(MountedRemote::new(wire.clone(), "urn:far:", "test://peer")),
+        Arc::new(JsonMeta),
+    ));
+    (wire, local)
+}
+
+fn actions(local: &Kernel, capability: &Capability) -> String {
+    let manifold = source("urn:kernel:actions");
+    let answer = block_on(Kernel::issue(local, manifold, capability)).expect("the manifold");
+    String::from_utf8(answer.bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn a_burst_of_callers_leaves_no_short_tool_list_behind() {
+    let (wire, local) = a_mount_taking(Duration::from_millis(20));
+    let callers: Vec<Capability> = (0..20)
+        .map(|n| caller(&format!("urn:iki:principal:caller{n}")))
+        .collect();
+    let burst: Vec<_> = callers
+        .iter()
+        .cloned()
+        .map(|capability| {
+            let local = Arc::clone(&local);
+            thread::spawn(move || actions(&local, &capability))
+        })
+        .collect();
+    for read in burst {
+        read.join().unwrap();
+    }
+    assert!(
+        wire.listings.load(Ordering::SeqCst) < callers.len(),
+        "the burst reaches the bound on listings"
+    );
+    // Quiet now: every caller's list has the peer's names, whatever the burst answered.
+    wire.set_delay(Duration::ZERO);
+    for capability in &callers {
+        let list = actions(&local, capability);
+        assert!(
+            list.contains("urn:far:quick")
+                && list.contains("urn:far:slow")
+                && !list.contains("mount-unavailable")
+                && !list.contains("contract unavailable"),
+            "{:?}: {list}",
+            capability.principal()
+        );
+    }
+}
+
+/// A transport whose peer is silent once, to the first listing or to the first contract read
+/// (`Meta`), and answers after that.
+struct SilentOnce {
+    wire: Arc<Wire>,
+    listing: AtomicBool,
+    meta: AtomicBool,
+}
+
+impl Resolver for SilentOnce {
+    fn issue(&self, request: Request) -> Result<(Representation, CacheStatus), Error> {
+        self.wire.issue(request)
+    }
+
+    fn issue_as(
+        &self,
+        request: Request,
+        capability: &Capability,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        if request.verb == Verb::Meta && self.meta.swap(false, Ordering::SeqCst) {
+            return Err(Error::Timeout("no answer".into()));
+        }
+        self.wire.issue_as(request, capability)
+    }
+
+    fn is_cached(&self, _request: &Request, _capability: &Capability) -> bool {
+        false
+    }
+
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.try_entries().ok().flatten()
+    }
+
+    fn try_entries(&self) -> Result<Option<Vec<SpaceEntry>>, Error> {
+        if self.listing.swap(false, Ordering::SeqCst) {
+            return Err(Error::Timeout("no answer".into()));
+        }
+        Ok(self.wire.entries())
+    }
+}
+
+/// A clock the test moves.
+#[derive(Clone)]
+struct Stepped(Arc<std::sync::atomic::AtomicU64>);
+
+impl Clock for Stepped {
+    fn now(&self) -> Time {
+        Time::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// A mount over a peer that is silent once (see [`SilentOnce`]), and its clock.
+fn a_mount_silent_once(listing: bool, meta: bool) -> (Kernel, Stepped) {
+    let (peer, _) = a_slow_peer();
+    let clock = Stepped(Arc::new(1_000.into()));
+    let transport = Arc::new(SilentOnce {
+        wire: peer.wire.clone(),
+        listing: AtomicBool::new(listing),
+        meta: AtomicBool::new(meta),
+    });
+    let local = Kernel::with_meta_renderer(
+        Arc::new(
+            MountedRemote::new(transport, "urn:far:", "test://peer")
+                .with_clock(Arc::new(clock.clone())),
+        ),
+        Arc::new(JsonMeta),
+    )
+    .with_clock(Arc::new(clock.clone()));
+    (local, clock)
+}
+
+#[test]
+fn a_peer_silent_once_is_back_in_the_catalog_after_the_cooldown() {
+    let (local, clock) = a_mount_silent_once(true, false);
+    let silent = actions(&local, &Capability::root());
+    assert!(silent.contains("mount-unavailable"), "{silent}");
+    assert!(!silent.contains("urn:far:quick"), "{silent}");
+    // Past the cooldown the peer is asked again, and it answers.
+    clock.0.fetch_add(31_000, Ordering::SeqCst);
+    let back = actions(&local, &Capability::root());
+    assert!(back.contains("urn:far:quick"), "{back}");
+    assert!(!back.contains("mount-unavailable"), "{back}");
+}
+
+#[test]
+fn a_peer_silent_once_to_a_contract_read_is_described_again_after_the_cooldown() {
+    let (local, clock) = a_mount_silent_once(false, true);
+    // The placeholder contract declares no action, so the name is missing from the list.
+    let silent = actions(&local, &Capability::root());
+    assert!(!silent.contains("urn:far:quick"), "{silent}");
+    clock.0.fetch_add(31_000, Ordering::SeqCst);
+    let back = actions(&local, &Capability::root());
+    assert!(back.contains("urn:far:quick"), "{back}");
+}
+
+// ---- A refused contract read does not guess --------------------------------------------------
+
+/// A peer whose `urn:fetch` takes a NAME (`xsd:anyURI`) and echoes it; a local kernel that
+/// mounts it and binds a document at `urn:doc`, each call taking 20 ms on the wire.
+fn a_name_taking_peer() -> Arc<Kernel> {
+    let fetch = FnEndpoint::new("fetch", |inv| {
+        let src = match inv.request.args.get("src") {
+            Some(ArgRef::Inline(bytes)) => bytes.clone(),
+            other => return Err(Error::Endpoint(format!("src: {other:?}"))),
+        };
+        Ok(Representation::new(ReprType::new("text/plain"), src))
+    })
+    .with_description(
+        Description::new("fetch")
+            .verb(Verb::Source)
+            .input(ikigai_core::ArgSpec::new("src").class("xsd:anyURI"))
+            .output("text/plain"),
+    );
+    let peer = Arc::new(Kernel::with_meta_renderer(
+        Arc::new(EndpointSpace::new().bind(Exact::new("urn:fetch"), fetch)),
+        Arc::new(JsonMeta),
+    ));
+    let wire = Arc::new(Wire::default());
+    wire.set_delay(Duration::from_millis(20));
+    wire.connect(peer);
+    let doc = FnEndpoint::new("doc", |_inv| {
+        Ok(Representation::new(
+            ReprType::new("text/plain"),
+            b"the document's content".to_vec(),
+        ))
+    })
+    .with_description(
+        Description::new("doc")
+            .verb(Verb::Source)
+            .output("text/plain"),
+    );
+    Arc::new(Kernel::with_meta_renderer(
+        Arc::new(Fallback::new(vec![
+            Arc::new(MountedRemote::new(wire, "urn:far:", "test://peer")),
+            Arc::new(EndpointSpace::new().bind(Exact::new("urn:doc"), doc)),
+        ])),
+        Arc::new(JsonMeta),
+    ))
+}
+
+#[test]
+fn a_forward_whose_contract_read_was_refused_sends_no_guessed_value() {
+    for callers in [9, 20] {
+        let local = a_name_taking_peer();
+        let calls: Vec<_> = (0..callers)
+            .map(|n| {
+                let local = Arc::clone(&local);
+                let capability = caller(&format!("urn:iki:principal:caller{n}"));
+                thread::spawn(move || {
+                    let request = source("urn:far:fetch")
+                        .with_arg("src", ArgRef::Reference(Iri::parse("urn:doc").unwrap()));
+                    block_on(Kernel::issue(&local, request, &capability))
+                })
+            })
+            .collect();
+        let mut refused = 0;
+        for call in calls {
+            match call.join().unwrap() {
+                Ok(answer) => assert_eq!(answer.bytes, b"urn:doc", "{callers} callers"),
+                Err(Error::RetryAfter {
+                    delay: None,
+                    detail,
+                }) => {
+                    assert!(detail.contains("mount.forwards.per_request"), "{detail}");
+                    refused += 1;
+                }
+                Err(other) => panic!("{callers} callers: {other:?}"),
+            }
+        }
+        assert!(refused < callers, "{callers} callers: some answer");
+    }
+}
+
+// ---- `invoke`, reached directly --------------------------------------------------------------
+
+/// A space that hands out its inner space's endpoints behind a wrapper that reaches them
+/// through `invoke`, never `invoke_body`: the path a caller of `Endpoint::invoke` takes.
+struct ViaInvoke(Arc<dyn Space>);
+
+impl Space for ViaInvoke {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0
+            .resolve(request, scope)
+            .map_endpoint(|inner| Arc::new(InvokeOnly(inner)) as Arc<dyn Endpoint>)
+    }
+
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.0.entries()
+    }
+}
+
+struct InvokeOnly(Arc<dyn Endpoint>);
+
+#[async_trait::async_trait]
+impl Endpoint for InvokeOnly {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
+        self.0.invoke(inv).await
+    }
+
+    fn describe(&self) -> Description {
+        self.0.describe()
+    }
+
+    fn meta_failure(&self) -> Option<Error> {
+        self.0.meta_failure()
+    }
+}
+
+#[test]
+fn invoke_takes_a_place_under_the_bound() {
+    let (peer, _) = a_slow_peer();
+    let local = Arc::new(Kernel::with_meta_renderer(
+        Arc::new(ViaInvoke(Arc::new(MountedRemote::new(
+            peer.wire.clone(),
+            "urn:far:",
+            "test://peer",
+        )))),
+        Arc::new(JsonMeta),
+    ));
+    let alice = caller("urn:iki:principal:alice");
+    let request = slow("one");
+    let held = hold(&local, &peer, &request, &alice, 8);
+    let ninth = within_a_second("the ninth copy through invoke", {
+        let local = Arc::clone(&local);
+        move || block_on(Kernel::issue(&local, request, &alice))
+    });
+    assert_refused_by_the_bound(ninth, "urn:far:slow", "the ninth copy through invoke");
+    let_go(peer, held);
+}
+
+#[test]
+fn invoke_sends_the_mount_call_deadline() {
+    let (peer, _) = a_slow_peer();
+    let wire = peer.wire.clone();
+    let local = Kernel::with_meta_renderer(
+        Arc::new(ViaInvoke(Arc::new(
+            MountedRemote::new(wire.clone(), "urn:far:", "test://peer")
+                .call_deadline(Duration::from_secs(300)),
+        ))),
+        Arc::new(JsonMeta),
+    );
+    block_on(Kernel::issue(
+        &local,
+        source("urn:far:quick"),
+        &Capability::root(),
+    ))
+    .unwrap();
+    assert_eq!(
+        last_source_run(&wire).time_left,
+        Some(Duration::from_secs(300))
+    );
+}
+
+// ---- A refused listing is not the peer's silence ---------------------------------------------
+
+#[test]
+fn a_listing_refused_by_the_bound_is_not_recorded_as_silence() {
+    let (wire, local) = a_mount_taking(Duration::from_millis(600));
+    // Eight listings reach the peer and are held there.
+    let held: Vec<_> = (0..FORWARDS_PER_REQUEST)
+        .map(|_| {
+            let local = Arc::clone(&local);
+            thread::spawn(move || Kernel::entries(&local))
+        })
+        .collect();
+    let started = Instant::now();
+    while wire.listings.load(Ordering::SeqCst) < FORWARDS_PER_REQUEST {
+        assert!(started.elapsed() < Duration::from_secs(5), "eight listings");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The ninth is refused by the bound, not sent.
+    let rows = Kernel::entries(&local).unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.pattern == "urn:far:ikigai:mount-unavailable"),
+        "{rows:?}"
+    );
+    assert_eq!(wire.listings.load(Ordering::SeqCst), FORWARDS_PER_REQUEST);
+    // While those eight are still in flight, the peer is not taken for silent: a describe
+    // asks it, and it answers with its contract.
+    wire.set_delay(Duration::ZERO);
+    let meta = Request::new(Verb::Meta, Iri::parse("urn:far:quick").unwrap())
+        .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
+    let answer = block_on(Kernel::issue(&local, meta, &Capability::root()));
+    assert!(
+        held.iter().any(|listing| !listing.is_finished()),
+        "asked while listings are in flight"
+    );
+    answer.expect("the peer describes its name: a refused listing is not its silence");
+    for listing in held {
+        listing.join().unwrap();
+    }
 }

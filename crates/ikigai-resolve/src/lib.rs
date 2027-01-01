@@ -338,6 +338,7 @@ impl Space for RemoteSpace {
             refused: None,
             forwards: Arc::clone(&self.forwards),
             call_deadline: self.call_deadline,
+            deferred: Mutex::new(None),
         }
         .resolution(request, scope)
     }
@@ -394,6 +395,17 @@ struct ForwardingEndpoint {
     forwards: Arc<ForwardBound>,
     /// The mount's call deadline, sent as the time left when the run has none.
     call_deadline: Option<std::time::Duration>,
+    /// A "not now" this endpoint's contract read met, which its forward answers with
+    /// instead of guessing. See [`refuse_if_deferred`](Self::refuse_if_deferred).
+    deferred: Mutex<Option<Deferred>>,
+}
+
+/// A contract read that was told "not now" (ledger #5604).
+struct Deferred {
+    /// The `RetryAfter` it met.
+    error: Error,
+    /// The PEER said it, rather than this mount's own bound on forwards.
+    by_peer: bool,
 }
 
 /// The refusal a mount gives a request whose time is pinned (ledger #5658):
@@ -432,6 +444,12 @@ fn refuse_pinned_time(origin: Option<&str>, target: &str) -> Error {
 /// caller's ninth concurrent copy of one request. Another caller, another name, and the
 /// same name with another argument each have their own count. A ring that changes its
 /// arguments at every lap is not caught here; it ends at the call deadline.
+///
+/// Callers with no principal (an unnamed capability, the host's own reads) share ONE count
+/// per request. A mount's contract read and its listing are counted under root, so every
+/// caller's describe of one name, and every listing, share one count too. A refused read
+/// is a `retry-after`, which a `--prefer` mount (a failover to the local name) answers from
+/// the local copy instead.
 pub const FORWARDS_PER_REQUEST: usize = 8;
 
 /// What a mount's bound counts: one forwarded request, or the listing it asks its peer for.
@@ -446,7 +464,17 @@ enum Forwarded {
 struct ForwardBound {
     /// `0` removes the bound.
     limit: usize,
-    in_flight: Mutex<HashMap<(Option<String>, Forwarded), usize>>,
+    /// Per key, the copies in flight and whether one was refused since the count was last
+    /// zero (see [`take`](Self::take)).
+    in_flight: Mutex<HashMap<(Option<String>, Forwarded), InFlight>>,
+}
+
+/// One key's entry under a [`ForwardBound`].
+#[derive(Default)]
+struct InFlight {
+    count: usize,
+    /// A listing was refused: every new listing is refused until `count` is back to zero.
+    draining: bool,
 }
 
 /// One forward's place under the bound, given back when the forward answers or fails.
@@ -462,9 +490,9 @@ impl Drop for ForwardSlot {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = in_flight.get_mut(&self.key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(entry) = in_flight.get_mut(&self.key) {
+            entry.count = entry.count.saturating_sub(1);
+            if entry.count == 0 {
                 in_flight.remove(&self.key);
             }
         }
@@ -482,6 +510,11 @@ impl ForwardBound {
     /// Take a place for one forward of `what` under `capability`, or refuse it with
     /// [`Error::RetryAfter`] and no delay when this caller already has `limit` copies of it in
     /// flight. `target` is the name as the caller wrote it, for the sentence.
+    ///
+    /// ★ A LISTING, once refused, refuses every new listing until those in flight have
+    /// ended. The real doors answer a listing with [`scoped_entries`], which enumerates the
+    /// kernel twice, so a loop of listings between two hosts doubles at every lap: refusing
+    /// only past the limit still lets each of the eight places fan out again below it.
     fn take(
         self: &Arc<Self>,
         capability: &Capability,
@@ -497,11 +530,14 @@ impl ForwardBound {
             .in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let count = in_flight.entry(key.clone()).or_insert(0);
-        if *count >= self.limit {
+        let entry = in_flight.entry(key.clone()).or_default();
+        if entry.count >= self.limit || entry.draining {
+            if key.1 == Forwarded::Listing {
+                entry.draining = true;
+            }
             return Err(refuse_past_the_bound(self.limit, origin, target, &key.1));
         }
-        *count += 1;
+        entry.count += 1;
         Ok(Some(ForwardSlot {
             bound: Arc::clone(self),
             key,
@@ -564,6 +600,11 @@ enum ContractFailure {
 }
 
 impl ContractFailure {
+    /// Whether a missing Meta renderer could explain this failure: not a "not now".
+    fn could_be_no_renderer(&self) -> bool {
+        !matches!(self, Self::Transport(Error::RetryAfter { .. }))
+    }
+
     fn reason(&self) -> String {
         match self {
             Self::Answer(reason) => reason.clone(),
@@ -705,6 +746,48 @@ impl ForwardingEndpoint {
         Ok(())
     }
 
+    /// Answer the forward with the "not now" its contract read met, instead of sending it
+    /// (ledger #5604), when:
+    ///
+    /// * the PEER answered the read with `RetryAfter`. It will answer the forward the same
+    ///   way, and in a loop between two hosts every such forward is one more lap: a looping
+    ///   `source` took 322 forwards without this, and about 34 with it.
+    /// * this mount's bound refused the read and the request holds a reference. Without the
+    ///   contract the kernel cannot tell an input that wants the NAME (`xsd:anyURI`) from one
+    ///   that wants the content, and [`wire_request`](Self::wire_request) would send the
+    ///   content where the name was meant. A request with no reference needs no contract to
+    ///   be sent as written, so it goes.
+    fn refuse_if_deferred(&self) -> Result<(), Error> {
+        let deferred = self
+            .deferred
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match deferred.as_ref() {
+            Some(Deferred { error, by_peer }) if *by_peer || self.holds_a_reference() => {
+                Err(error.clone())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn holds_a_reference(&self) -> bool {
+        self.request
+            .args
+            .values()
+            .any(|value| matches!(value, ArgRef::Reference(_)))
+    }
+
+    /// Remember a "not now" a contract read met. See [`Deferred`].
+    fn defer(&self, error: &Error, by_peer: bool) {
+        *self
+            .deferred
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Deferred {
+            error: error.clone(),
+            by_peer,
+        });
+    }
+
     /// One place under the mount's bound on forwards for this invocation's caller and this
     /// request (ledger #5604), or the refusal past it. See [`FORWARDS_PER_REQUEST`].
     fn take_forward(&self, inv: &Invocation<'_>) -> Result<Option<ForwardSlot>, Error> {
@@ -743,7 +826,10 @@ impl ForwardingEndpoint {
             self.origin.as_deref(),
         ) {
             Ok(slot) => slot,
-            Err(refused) => return Err(Lookup::Unavailable(ContractFailure::Transport(refused))),
+            Err(refused) => {
+                self.defer(&refused, false);
+                return Err(Lookup::Unavailable(ContractFailure::Transport(refused)));
+            }
         };
         let run = run_with_deadline(RunContext::default(), self.call_deadline);
         let answer = if run.carries_context() {
@@ -772,6 +858,7 @@ impl ForwardingEndpoint {
             // as the answer to a `Meta`, so a loop's refusal reaches the caller, and not
             // counted as silence, because the peer answered.
             Err(error @ Error::RetryAfter { .. }) => {
+                self.defer(&error, true);
                 Err(Lookup::Unavailable(ContractFailure::Transport(error)))
             }
             Err(error) if is_transport_failure(&error) => {
@@ -808,6 +895,7 @@ impl Endpoint for ForwardingEndpoint {
         // The run's context rides along (wire v9): what is left of its retry pool and its
         // deadline, so the peer bounds this sub-request by the run the door minted here.
         self.refuse_if_pinned(inv)?;
+        self.refuse_if_deferred()?;
         // Held until the peer answers: one place under the bound (ledger #5604).
         let _slot = self.take_forward(inv)?;
         let run = run_with_deadline(RunContext::of(inv), self.call_deadline);
@@ -839,6 +927,7 @@ impl Endpoint for ForwardingEndpoint {
     /// and collects under the run's byte pool only when its caller asked for bytes.
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>, Error> {
         self.refuse_if_pinned(inv)?;
+        self.refuse_if_deferred()?;
         // Held until the peer answers: one place under the bound (ledger #5604).
         let _slot = self.take_forward(inv)?;
         let run = run_with_deadline(RunContext::of(inv), self.call_deadline);
@@ -881,9 +970,11 @@ impl Endpoint for ForwardingEndpoint {
         // deadline would be paid per row and a bounded call would still add up to an
         // unbounded walk — the deadline bounds a CALL, this bounds the WALK.
         // A `Meta` resolution already asked (see `resolution`): its answer is the answer.
-        let reason = match &self.contract {
+        let (reason, advice) = match &self.contract {
             Some(Contract::Read(description)) => return (**description).clone(),
-            Some(Contract::Unavailable(failure)) => failure.reason(),
+            Some(Contract::Unavailable(failure)) => {
+                (failure.reason(), failure.could_be_no_renderer())
+            }
             None => {
                 let now = self.now();
                 if let Some(error) = self.health.as_ref().and_then(|health| health.failing()) {
@@ -891,6 +982,7 @@ impl Endpoint for ForwardingEndpoint {
                         self.origin.as_deref(),
                         self.request.target.as_str(),
                         &error.to_string(),
+                        true,
                     );
                 }
                 // The floor and a routing read land here once per resolution, because each
@@ -908,10 +1000,13 @@ impl Endpoint for ForwardingEndpoint {
                     // Asked off a `Meta` resolution — a floor or a routing read on a hit
                     // that resolved under another verb. The invoke will say "unresolved"
                     // itself; here there is only a contract to fail to read.
-                    Err(Lookup::Unbound) => {
-                        format!("it resolves nothing at `{}`", self.request.target)
+                    Err(Lookup::Unbound) => (
+                        format!("it resolves nothing at `{}`", self.request.target),
+                        true,
+                    ),
+                    Err(Lookup::Unavailable(failure)) => {
+                        (failure.reason(), failure.could_be_no_renderer())
                     }
-                    Err(Lookup::Unavailable(failure)) => failure.reason(),
                 }
             }
         };
@@ -919,8 +1014,24 @@ impl Endpoint for ForwardingEndpoint {
             self.origin.as_deref(),
             self.request.target.as_str(),
             &reason,
+            advice,
         )
     }
+}
+
+/// The stderr line [`unavailable`] writes once per (peer, reason).
+fn no_contract_line(peer: &str, target: &str, reason: &str, advice: bool) -> String {
+    let advice = if advice {
+        " (A peer needs a Meta renderer and `ikigai-vocab` >= 0.1.47 to serve the JSON Meta \
+         face.)"
+    } else {
+        ""
+    };
+    format!(
+        "ikigai: {peer} did not answer with a contract for `{target}` — {reason}. Its \
+         endpoints will present no actions and named arguments will not be routed to \
+         them.{advice}"
+    )
 }
 
 /// A peer's answer as the MOUNTING kernel may hold it: never cacheable here (ledger #92).
@@ -988,7 +1099,10 @@ fn as_held_here<B>(representation: Representation<B>) -> Representation<B> {
 /// so an un-deduplicated note would print on every request through a degraded mount — which
 /// is not "loud", it is noise that gets filtered out. Keyed by (peer, reason) so a peer that
 /// later fails differently still says so; bounded by peers × failure kinds.
-fn unavailable(origin: Option<&str>, target: &str, reason: &str) -> Description {
+///
+/// The advice about a Meta renderer is given only when `advice` says the failure could be
+/// its absence: a "not now" (`retry-after`, such as a bound on forwards) is not.
+fn unavailable(origin: Option<&str>, target: &str, reason: &str, advice: bool) -> Description {
     let peer = origin.unwrap_or("a mounted peer");
     let once = format!("{peer}\u{1}{reason}");
     let first = {
@@ -999,14 +1113,14 @@ fn unavailable(origin: Option<&str>, target: &str, reason: &str) -> Description 
             .unwrap_or(false)
     };
     if first {
-        eprintln!(
-            "ikigai: {peer} did not answer with a contract for `{target}` — {reason}. \
-             Its endpoints will present no actions and named arguments will not be routed \
-             to them. (A peer needs a Meta renderer and `ikigai-vocab` >= 0.1.47 to serve \
-             the JSON Meta face.)"
-        );
+        eprintln!("{}", no_contract_line(peer, target, reason, advice));
     }
     Description::new("remote")
+        // ★ Never kept (ledger #5604): the failure may be momentary (a bound on forwards
+        // reached in a burst, a peer silent once), and a kernel that kept what it derived
+        // from this placeholder would go on listing the name without its contract after
+        // the peer answers again.
+        .contract_volatile()
         .title("contract unavailable")
         .summary(format!(
             "{peer} did not answer with a contract for `{target}`: {reason}. This row is a \
@@ -1392,7 +1506,10 @@ impl Endpoint for MountUnavailable {
     }
 
     fn describe(&self) -> Description {
+        // ★ Never kept (ledger #5604), like the row's answer: once the peer lists again,
+        // the catalog must drop this row, not go on serving it from a contract cache.
         Description::new("mount-unavailable")
+            .contract_volatile()
             .title(format!("mount unavailable: {}", self.origin))
             .summary(self.summary())
             .verb(Verb::Source)
@@ -1638,6 +1755,7 @@ impl Space for MountedRemote {
             refused: None,
             forwards: Arc::clone(&self.forwards),
             call_deadline: self.call_deadline,
+            deferred: Mutex::new(None),
         }
         .resolution(request, scope)
     }
@@ -2564,6 +2682,31 @@ mod tests {
                 ),
             );
         Kernel::new(Arc::new(space))
+    }
+
+    /// A refused describe ("not now") gives no advice about a Meta renderer, which cannot be
+    /// its cause (ledger #5604); any other failure to read a contract still does.
+    #[test]
+    fn the_no_contract_line_advises_a_meta_renderer_only_where_it_could_be_the_cause() {
+        let refused =
+            no_contract_line("test://peer", "urn:x", "it refused the Meta request", false);
+        assert!(!refused.contains("Meta renderer"), "{refused}");
+        assert!(!refused.contains("ikigai-vocab"), "{refused}");
+        assert!(
+            refused.ends_with("will not be routed to them."),
+            "{refused}"
+        );
+        let other = no_contract_line("test://peer", "urn:x", "its answer was not JSON", true);
+        assert!(
+            other.contains("Meta renderer") && other.contains("ikigai-vocab"),
+            "{other}"
+        );
+        let unavailable = ContractFailure::Transport(Error::RetryAfter {
+            delay: None,
+            detail: "past the bound".into(),
+        });
+        assert!(!unavailable.could_be_no_renderer());
+        assert!(ContractFailure::Transport(Error::Timeout("t".into())).could_be_no_renderer());
     }
 
     #[test]
