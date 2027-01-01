@@ -238,6 +238,14 @@ fn lisp_blocks_keep_hash_lines_and_resume_comments_after_each_exit() {
         .map(|(n, line)| (n, line.to_string()))
         .collect::<Vec<_>>()
     );
+    let canceled =
+        ikigai_engine::Script::parse(":lisp\nignored\n:lisp\n# after cancel\n:end\n# after end\n")
+            .unwrap();
+    let lines = canceled.bind(&args(&[])).unwrap();
+    assert_eq!(
+        lines.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        vec![1, 2, 3, 5]
+    );
     assert!(ikigai_engine::Script::parse(":lisp\n{missing}\n:end\n").is_err());
 }
 
