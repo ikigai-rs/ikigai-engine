@@ -25,7 +25,8 @@ unmatched block delimiters report the script and line.
 In a stored script only `:end` closes a block, as in a script file: a blank line inside one
 is ignored. A stored script that ended its block with a blank line is now refused, naming
 the line that opened it; add `:end`. A script's answer no longer starts with the prompt's
-"lisp mode" line.
+"lisp mode" line. Scripts run through `Engine::run_script` also end blocks only at
+`:end`; scripts that relied on a blank line should add `:end`.
 
 ## 0.8.2
 

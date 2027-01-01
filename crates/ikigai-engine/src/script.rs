@@ -137,13 +137,13 @@ impl Script {
             let trimmed = line.trim();
             if in_lisp {
                 lines.push((number, line.to_string()));
-                if trimmed.is_empty() || trimmed == ":end" || trimmed == ":lisp" {
+                if trimmed == ":end" || trimmed == ":lisp" {
                     in_lisp = false;
                 }
                 continue;
             }
             if !is_comment(line) {
-                in_lisp = trimmed.split_whitespace().next() == Some(":lisp");
+                in_lisp = trimmed == ":lisp";
                 lines.push((number, line.to_string()));
                 continue;
             }
@@ -414,29 +414,7 @@ impl Engine {
             Ok(lines) => lines,
             Err(error) => return refused(error),
         };
-        let mut actions = Vec::new();
-        for (number, line) in lines {
-            let action = self.eval_async(&line).await;
-            let failed = match &action {
-                Action::Output(entry) => entry.result.as_ref().err().cloned(),
-                _ => None,
-            };
-            let quit = matches!(action, Action::Quit);
-            actions.push((number, action));
-            if let Some(message) = failed {
-                return ScriptRun {
-                    actions,
-                    error: Some(at(number, message)),
-                };
-            }
-            if quit {
-                break;
-            }
-        }
-        ScriptRun {
-            actions,
-            error: None,
-        }
+        self.run_script_lines(lines).await
     }
 }
 
@@ -476,15 +454,31 @@ impl Engine {
             .map_err(|error| format!("the script {iri}: {error}"))?;
         self.scripts.borrow_mut().push(iri.clone());
         let _running = Running(&self.scripts);
-        self.run_script_lines(&iri, lines).await
+        let run = self.run_script_lines(lines).await;
+        let mut answers = Vec::new();
+        for (_, action) in run.actions {
+            match action {
+                Action::Output(entry) => {
+                    if let Ok(answer) = entry.result {
+                        answers.push(answer);
+                    }
+                }
+                Action::Help => answers.push(HELP.to_string()),
+                Action::Quit | Action::Clear | Action::Noop => {}
+            }
+        }
+        if let Some(error) = run.error {
+            return Err(format!(
+                "the script {iri} stopped at line {}: {}",
+                error.line.expect("script execution errors name a line"),
+                error.message
+            ));
+        }
+        Ok(answers.join("\n"))
     }
 
-    async fn run_script_lines(
-        &self,
-        iri: &str,
-        lines: Vec<(usize, String)>,
-    ) -> Result<String, String> {
-        let mut answers = Vec::new();
+    async fn run_script_lines(&self, lines: Vec<(usize, String)>) -> ScriptRun {
+        let mut actions = Vec::new();
         let mut block: Option<(usize, Vec<String>)> = None;
         for (number, line) in lines {
             let text = line.trim();
@@ -498,11 +492,10 @@ impl Engine {
                     continue;
                 }
                 (":end", None) => {
-                    return Err(format!(
-                        "the script {iri} stopped at line {number}: there is no \
-                        Lisp block to end with `:end`, so remove this line or open a block with \
-                        `:lisp`"
-                    ));
+                    return ScriptRun {
+                        actions,
+                        error: Some(at(number, "there is no Lisp block to end with `:end`, so remove this line or open a block with `:lisp`")),
+                    };
                 }
                 (":end", Some((_, program))) => {
                     let action = self.eval_lisp_async(&program.join("\n")).await;
@@ -517,34 +510,36 @@ impl Engine {
                 }
                 (_, None) => {
                     if let Some(command @ (":lisp" | ":end")) = text.split_whitespace().next() {
-                        return Err(format!(
-                            "the script {iri} stopped at line {number}: write \
-                            `{command}` on a line by itself"
-                        ));
+                        return ScriptRun {
+                            actions,
+                            error: Some(at(
+                                number,
+                                format!("write `{command}` on a line by itself"),
+                            )),
+                        };
                     }
-                    // Boxed: a line may itself be a `script` command, so this future may hold itself.
+                    // Boxed because a script command can recursively run another script.
                     Box::pin(self.eval_background_async(&line)).await
                 }
             };
-            match action {
-                Action::Output(entry) => match entry.result {
-                    Ok(answer) => answers.push(answer),
-                    Err(e) => {
-                        return Err(format!("the script {iri} stopped at line {number}: {e}"))
-                    }
-                },
-                Action::Help => answers.push(HELP.to_string()),
-                Action::Quit => break,
-                Action::Clear | Action::Noop => {}
+            let failed = match &action {
+                Action::Output(entry) => entry.result.as_ref().err().cloned(),
+                _ => None,
+            };
+            let quit = matches!(action, Action::Quit);
+            actions.push((number, action));
+            if let Some(message) = failed {
+                return ScriptRun {
+                    actions,
+                    error: Some(at(number, message)),
+                };
+            }
+            if quit {
+                break;
             }
         }
-        if let Some((start, _)) = block {
-            return Err(format!(
-                "the script {iri} stopped at line {start}: close the open \
-                `:lisp` block with `:end`"
-            ));
-        }
-        Ok(answers.join("\n"))
+        let error = block.map(|(start, _)| at(start, "close the open `:lisp` block with `:end`"));
+        ScriptRun { actions, error }
     }
 }
 

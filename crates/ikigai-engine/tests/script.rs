@@ -229,9 +229,10 @@ fn lisp_blocks_keep_hash_lines_and_resume_comments_after_each_exit() {
             (11, ":lisp"),
             (12, "#t"),
             (13, ""),
+            (14, "# after blank"),
             (15, ":lisp"),
-            (16, "#t"),
             (17, ":lisp"),
+            (18, "# after cancel"),
         ]
         .into_iter()
         .map(|(n, line)| (n, line.to_string()))
@@ -511,9 +512,31 @@ fn blank_line_in_lisp_block_keeps_hash_source() {
     let script = ikigai_engine::Script::parse(":lisp\n(if\n\n#t\n1 2)\n:end\n").unwrap();
     let lines = script.bind(&args(&[])).unwrap();
     assert!(lines.iter().any(|(_, line)| line == "#t"));
-    let (engine, _) = engine();
+    let stored = EndpointSpace::new().bind(
+        Exact::new("urn:t:boolean.iki"),
+        FnEndpoint::new("boolean", |_: &Invocation<'_>| {
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                b":lisp\n(if\n\n#t\n1 2)\n:end\n".to_vec(),
+            ))
+        }),
+    );
+    let engine = Engine::new(Kernel::with_meta_renderer(
+        Arc::new(ikigai_core::Fallback::new(vec![
+            Arc::new(stored),
+            Arc::new(ikigai_lisp::space()),
+        ])),
+        Arc::new(JsonRenderer),
+    ));
+    let expected = match engine.eval("(if #t 1 2)") {
+        Action::Output(entry) => entry.result.unwrap(),
+        _ => panic!("expected Lisp output"),
+    };
     let run = engine.run_script(":lisp\n(if\n\n#t\n1 2)\n:end\n", &args(&[]));
-    assert_eq!(answers(&run), vec![(6, Ok("1".to_string()))]);
+    assert_eq!(answers(&run), vec![(6, Ok(expected.clone()))]);
+    assert!(
+        matches!(engine.eval("script urn:t:boolean.iki"), Action::Output(entry) if entry.result == Ok(expected))
+    );
 }
 
 #[test]
@@ -622,4 +645,20 @@ fn nested_scripts_still_enforce_the_depth_limit_and_unwind() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn run_script_refuses_open_block_and_preserves_interactive_buffer() {
+    let (engine, _) = engine();
+    engine.eval(":lisp");
+    engine.eval("(user-form)");
+    let completed = engine.run_script(":lisp\n(script-form)\n:end\n", &args(&[]));
+    assert_eq!(answers(&completed), vec![(3, Ok("(script-form)".into()))]);
+    let run = engine.run_script("# comment\n:lisp\n(unfinished)\n", &args(&[]));
+    let error = run.error.unwrap();
+    assert_eq!(error.line, Some(2));
+    assert_eq!(error.message, "close the open `:lisp` block with `:end`");
+    assert!(
+        matches!(engine.eval(":end"), Action::Output(entry) if entry.result == Ok("(user-form)".into()))
+    );
 }
