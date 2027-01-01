@@ -605,6 +605,13 @@ impl ContractFailure {
         !matches!(self, Self::Transport(Error::RetryAfter { .. }))
     }
 
+    /// Whether asking again later could read the contract: a timeout, a "not now" from the
+    /// peer or this mount's own bound. A peer that answered without a contract (no Meta
+    /// renderer, a refused `Meta`) will answer the same way next time. See [`unavailable`].
+    fn is_momentary(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+
     fn reason(&self) -> String {
         match self {
             Self::Answer(reason) => reason.clone(),
@@ -757,15 +764,27 @@ impl ForwardingEndpoint {
     ///   that wants the content, and [`wire_request`](Self::wire_request) would send the
     ///   content where the name was meant. A request with no reference needs no contract to
     ///   be sent as written, so it goes.
+    ///
+    /// A refusal is returned once, then forgotten, so a retry placed directly around the
+    /// mount calls this endpoint again and reaches the peer. Only while the request holds a
+    /// reference is it kept: the contract is still unknown, and refusing stays right.
     fn refuse_if_deferred(&self) -> Result<(), Error> {
-        let deferred = self
+        let mut deferred = self
             .deferred
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match deferred.as_ref() {
-            Some(Deferred { error, by_peer }) if *by_peer || self.holds_a_reference() => {
-                Err(error.clone())
+        match deferred.take() {
+            Some(Deferred { error, by_peer }) if self.holds_a_reference() => {
+                *deferred = Some(Deferred {
+                    error: error.clone(),
+                    by_peer,
+                });
+                Err(error)
             }
+            Some(Deferred {
+                error,
+                by_peer: true,
+            }) => Err(error),
             _ => Ok(()),
         }
     }
@@ -970,11 +989,13 @@ impl Endpoint for ForwardingEndpoint {
         // deadline would be paid per row and a bounded call would still add up to an
         // unbounded walk — the deadline bounds a CALL, this bounds the WALK.
         // A `Meta` resolution already asked (see `resolution`): its answer is the answer.
-        let (reason, advice) = match &self.contract {
+        let (reason, advice, momentary) = match &self.contract {
             Some(Contract::Read(description)) => return (**description).clone(),
-            Some(Contract::Unavailable(failure)) => {
-                (failure.reason(), failure.could_be_no_renderer())
-            }
+            Some(Contract::Unavailable(failure)) => (
+                failure.reason(),
+                failure.could_be_no_renderer(),
+                failure.is_momentary(),
+            ),
             None => {
                 let now = self.now();
                 if let Some(error) = self.health.as_ref().and_then(|health| health.failing()) {
@@ -982,6 +1003,8 @@ impl Endpoint for ForwardingEndpoint {
                         self.origin.as_deref(),
                         self.request.target.as_str(),
                         &error.to_string(),
+                        true,
+                        // The peer was silent: it may answer after the cooldown.
                         true,
                     );
                 }
@@ -1003,10 +1026,13 @@ impl Endpoint for ForwardingEndpoint {
                     Err(Lookup::Unbound) => (
                         format!("it resolves nothing at `{}`", self.request.target),
                         true,
+                        false,
                     ),
-                    Err(Lookup::Unavailable(failure)) => {
-                        (failure.reason(), failure.could_be_no_renderer())
-                    }
+                    Err(Lookup::Unavailable(failure)) => (
+                        failure.reason(),
+                        failure.could_be_no_renderer(),
+                        failure.is_momentary(),
+                    ),
                 }
             }
         };
@@ -1015,6 +1041,7 @@ impl Endpoint for ForwardingEndpoint {
             self.request.target.as_str(),
             &reason,
             advice,
+            momentary,
         )
     }
 }
@@ -1102,7 +1129,16 @@ fn as_held_here<B>(representation: Representation<B>) -> Representation<B> {
 ///
 /// The advice about a Meta renderer is given only when `advice` says the failure could be
 /// its absence: a "not now" (`retry-after`, such as a bound on forwards) is not.
-fn unavailable(origin: Option<&str>, target: &str, reason: &str, advice: bool) -> Description {
+///
+/// `momentary` says the failure may pass: a timeout, or a "not now" from the peer or from
+/// this mount's bound on forwards. Only then is the placeholder marked never kept.
+fn unavailable(
+    origin: Option<&str>,
+    target: &str,
+    reason: &str,
+    advice: bool,
+    momentary: bool,
+) -> Description {
     let peer = origin.unwrap_or("a mounted peer");
     let once = format!("{peer}\u{1}{reason}");
     let first = {
@@ -1115,18 +1151,22 @@ fn unavailable(origin: Option<&str>, target: &str, reason: &str, advice: bool) -
     if first {
         eprintln!("{}", no_contract_line(peer, target, reason, advice));
     }
-    Description::new("remote")
-        // ★ Never kept (ledger #5604): the failure may be momentary (a bound on forwards
-        // reached in a burst, a peer silent once), and a kernel that kept what it derived
-        // from this placeholder would go on listing the name without its contract after
-        // the peer answers again.
-        .contract_volatile()
-        .title("contract unavailable")
-        .summary(format!(
-            "{peer} did not answer with a contract for `{target}`: {reason}. This row is a \
+    let placeholder = Description::new("remote");
+    let placeholder = if momentary {
+        // ★ Never kept (ledger #5604) when the failure may pass (a bound on forwards reached
+        // in a burst, a peer silent once): a kernel that kept what it derived from this
+        // placeholder would go on listing the name without its contract after the peer
+        // answers again. A lasting failure is kept like any contract, or every catalog read
+        // would ask such a peer again for each of its names.
+        placeholder.contract_volatile()
+    } else {
+        placeholder
+    };
+    placeholder.title("contract unavailable").summary(format!(
+        "{peer} did not answer with a contract for `{target}`: {reason}. This row is a \
              placeholder, not the peer's declaration — the actions it really offers are \
              unknown here, and named arguments are not routed."
-        ))
+    ))
 }
 
 /// How long a mount believes that its peer cannot describe itself, before asking again.

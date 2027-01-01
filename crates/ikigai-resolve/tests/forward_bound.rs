@@ -991,3 +991,214 @@ fn a_listing_refused_by_the_bound_is_not_recorded_as_silence() {
         listing.join().unwrap();
     }
 }
+
+// ---- A contract that can never be read does not stop the catalog being kept ------------------
+
+/// A `Meta` face that is not JSON: the answer of a peer below `ikigai-vocab` 0.1.47.
+struct TurtleMeta;
+
+impl MetaRenderer for TurtleMeta {
+    fn render(
+        &self,
+        _description: &Description,
+        _target: &ReprType,
+    ) -> ikigai_core::Result<Representation> {
+        Ok(Representation::new(
+            ReprType::new("text/turtle"),
+            b"<urn:x> a <urn:y> .".to_vec(),
+        ))
+    }
+}
+
+#[test]
+fn a_contract_that_can_never_be_read_leaves_the_catalog_kept() {
+    let mut space = EndpointSpace::new();
+    for n in 0..20 {
+        space = space.bind(
+            Exact::new(format!("urn:name{n}")),
+            FnEndpoint::new("name", |_inv| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    b"x".to_vec(),
+                ))
+            })
+            .with_description(
+                Description::new("name")
+                    .verb(Verb::Source)
+                    .output("text/plain"),
+            ),
+        );
+    }
+    let peer = Arc::new(Kernel::with_meta_renderer(
+        Arc::new(space),
+        Arc::new(TurtleMeta),
+    ));
+    let wire = Wire::to(peer);
+    let local = Kernel::with_meta_renderer(
+        Arc::new(MountedRemote::new(wire.clone(), "urn:far:", "test://peer")),
+        Arc::new(JsonMeta),
+    );
+    let catalog = || {
+        block_on(Kernel::issue(
+            &local,
+            source("urn:kernel:catalog"),
+            &Capability::root(),
+        ))
+        .expect("the catalog")
+    };
+    catalog();
+    let (calls, listings) = (wire.runs().len(), wire.listings.load(Ordering::SeqCst));
+    assert!(
+        calls >= 20,
+        "the first read asks for each contract: {calls}"
+    );
+    catalog();
+    assert_eq!(
+        (wire.runs().len(), wire.listings.load(Ordering::SeqCst)),
+        (calls, listings),
+        "the second read asks the peer nothing"
+    );
+}
+
+// ---- A "not now" to the describe ------------------------------------------------------------
+
+/// A transport whose peer answers `Meta` with "not now" `refusals` times, then as the wire.
+struct NotNow {
+    wire: Arc<Wire>,
+    refusals: AtomicUsize,
+}
+
+impl Resolver for NotNow {
+    fn issue(&self, request: Request) -> Result<(Representation, CacheStatus), Error> {
+        self.issue_as(request, &Capability::root())
+    }
+
+    fn issue_as(
+        &self,
+        request: Request,
+        capability: &Capability,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        self.issue_as_in_run(request, capability, &RunContext::default())
+    }
+
+    fn issue_as_in_run(
+        &self,
+        request: Request,
+        capability: &Capability,
+        run: &RunContext,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        // One caller at a time in these tests, so a load and a sub are enough.
+        if request.verb == Verb::Meta && self.refusals.load(Ordering::SeqCst) > 0 {
+            self.refusals.fetch_sub(1, Ordering::SeqCst);
+            return Err(Error::RetryAfter {
+                delay: None,
+                detail: "the peer says not now".into(),
+            });
+        }
+        self.wire.issue_as_in_run(request, capability, run)
+    }
+
+    fn is_cached(&self, _request: &Request, _capability: &Capability) -> bool {
+        false
+    }
+
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.wire.entries()
+    }
+}
+
+/// A mount through [`ViaInvoke`] over a peer that says "not now" to `refusals` describes, with
+/// `retry` placing a retry of one directly around each mounted endpoint.
+fn a_mount_told_not_now(refusals: usize, retry: bool) -> (Arc<Wire>, Kernel) {
+    let (peer, _) = a_slow_peer();
+    let wire = peer.wire.clone();
+    let mount: Arc<dyn Space> = Arc::new(MountedRemote::new(
+        Arc::new(NotNow {
+            wire: wire.clone(),
+            refusals: AtomicUsize::new(refusals),
+        }),
+        "urn:far:",
+        "test://peer",
+    ));
+    let space: Arc<dyn Space> = if retry {
+        Arc::new(RetryOnce(mount))
+    } else {
+        Arc::new(ViaInvoke(mount))
+    };
+    (wire, Kernel::with_meta_renderer(space, Arc::new(JsonMeta)))
+}
+
+fn sources_forwarded(wire: &Wire) -> usize {
+    wire.runs()
+        .iter()
+        .filter(|(verb, _)| *verb == Verb::Source)
+        .count()
+}
+
+#[test]
+fn invoke_sends_no_forward_after_the_peer_said_not_now_to_the_describe() {
+    let (wire, local) = a_mount_told_not_now(usize::MAX, false);
+    let answer = block_on(Kernel::issue(
+        &local,
+        source("urn:far:quick"),
+        &Capability::root(),
+    ));
+    assert!(
+        matches!(&answer, Err(Error::RetryAfter { detail, .. }) if detail.contains("not now")),
+        "{answer:?}"
+    );
+    assert_eq!(sources_forwarded(&wire), 0, "no forward after \"not now\"");
+}
+
+/// A space whose endpoints call their inner endpoint's `invoke` once more when it answers
+/// "not now": a retry placed directly around a mounted endpoint.
+struct RetryOnce(Arc<dyn Space>);
+
+impl Space for RetryOnce {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        self.0
+            .resolve(request, scope)
+            .map_endpoint(|inner| Arc::new(RetriedOnce(inner)) as Arc<dyn Endpoint>)
+    }
+
+    fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        self.0.entries()
+    }
+}
+
+struct RetriedOnce(Arc<dyn Endpoint>);
+
+#[async_trait::async_trait]
+impl Endpoint for RetriedOnce {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
+        match self.0.invoke(inv).await {
+            Err(Error::RetryAfter { .. }) => self.0.invoke(inv).await,
+            answer => answer,
+        }
+    }
+
+    fn describe(&self) -> Description {
+        self.0.describe()
+    }
+
+    fn meta_failure(&self) -> Option<Error> {
+        self.0.meta_failure()
+    }
+}
+
+#[test]
+fn a_retry_directly_around_a_mount_reaches_the_peer() {
+    let (wire, local) = a_mount_told_not_now(1, true);
+    let answer = block_on(Kernel::issue(
+        &local,
+        source("urn:far:quick"),
+        &Capability::root(),
+    ))
+    .expect("the retry is answered");
+    assert_eq!(answer.bytes, b"quick");
+    assert_eq!(
+        sources_forwarded(&wire),
+        1,
+        "the second call reaches the peer"
+    );
+}

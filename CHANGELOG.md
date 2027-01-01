@@ -38,10 +38,14 @@ per lap) stays small. A forward is not sent after its peer answered the contract
 `retry-after`: that answer is returned. A forward whose contract read the bound refused, and
 which holds a reference, is refused with the same `retry-after` rather than sent without its
 contract (the reference could go as the document's content where the peer wants its name).
-The placeholder contract of a name whose contract could not be read, and the
-`mount-unavailable` row, are never kept by the kernel, so a burst that reached the bound, or a
-peer silent once, leaves no short tool list behind. The stderr line for a refused describe no
-longer gives advice about a Meta renderer.
+The placeholder contract of a name whose contract read timed out or was told "not now" (by
+the peer or by the bound), and the `mount-unavailable` row, are never kept by the kernel, so
+a burst that reached the bound, or a peer silent once, leaves no short tool list behind. A
+placeholder for a lasting failure (a peer with no Meta renderer, or one that refuses a name's
+`Meta`) is kept as before, so a catalog read does not ask that peer again for each name. A
+forward's "not now" is returned once: a retry placed directly around the mount calls the peer
+again, unless the request holds a reference. The stderr line for a refused describe no longer
+gives advice about a Meta renderer.
 
 ## 0.8.2
 
