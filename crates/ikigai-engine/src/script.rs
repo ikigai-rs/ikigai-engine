@@ -3,10 +3,12 @@
 //! A script is the lines a person would type at the REPL, run in file order, with three
 //! additions:
 //!
-//! * **Comments.** A line whose first non-blank character is `#` is a comment, so a `#!`
+//! * **Comments.** Outside a Lisp block, a line whose first non-blank character is `#` is
+//!   a comment, so a `#!`
 //!   first line (a shebang) is one too. A `#` anywhere else keeps its meaning
 //!   (`in=#243` still sends `#243`). [`Engine::eval`] skips such a line as well, so a file
 //!   replayed through the shell (`ikigai --quiet < file`) reads its comments the same way.
+//!   Inside a `:lisp` block, lines beginning with `#` are Lisp source.
 //! * **Parameters.** `# @param <name>` or `# @param <name> = <default>` declares one, and a
 //!   line uses it as `{name}`, the capture spelling of name templates. A name is an
 //!   identifier (`^[A-Za-z_][A-Za-z0-9_-]*$`, the pattern of a plan's `ik:inputName`). An
@@ -14,7 +16,8 @@
 //!   default must be given; a parameter the script does not declare is refused by name.
 //!   A doubled brace is template text, not a parameter: `{{` through the next `}}` is copied
 //!   as it is (ledger #3186), so a script that writes a template (`$h{{mag}}`) carries its
-//!   placeholders through untouched.
+//!   placeholders through untouched. Parameter substitution also applies inside Lisp blocks;
+//!   declarations there are Lisp source, not script declarations.
 //! * **Stop on error.** The run stops at the first line that fails and reports that line's
 //!   number and error ([`ScriptError`]); a host exits non-zero on it.
 //!
@@ -127,9 +130,19 @@ impl Script {
     pub fn parse(text: &str) -> Result<Script, ScriptError> {
         let mut params: Vec<Param> = Vec::new();
         let mut lines = Vec::new();
+        let mut in_lisp = false;
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
+            let trimmed = line.trim();
+            if in_lisp {
+                lines.push((number, line.to_string()));
+                if trimmed.is_empty() || trimmed == ":end" || trimmed == ":lisp" {
+                    in_lisp = false;
+                }
+                continue;
+            }
             if !is_comment(line) {
+                in_lisp = trimmed.split_whitespace().next() == Some(":lisp");
                 lines.push((number, line.to_string()));
                 continue;
             }

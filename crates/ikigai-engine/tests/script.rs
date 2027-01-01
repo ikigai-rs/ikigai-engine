@@ -152,6 +152,38 @@ fn a_hash_anywhere_else_keeps_its_meaning() {
     }
 }
 
+#[test]
+fn lisp_blocks_keep_hash_lines_and_resume_comments_after_each_exit() {
+    let script = ikigai_engine::Script::parse(
+        "# @param x = value\n:lisp\n#t\n#f\n#\\a\n#(1 2)\n# @param inside\n{x}\n:end\n# after end\n:lisp\n#t\n\n# after blank\n:lisp\n#t\n:lisp\n# after cancel\n",
+    ).unwrap();
+    assert_eq!(script.params().len(), 1);
+    let lines = script.bind(&args(&[])).unwrap();
+    assert_eq!(
+        lines,
+        vec![
+            (2, ":lisp"),
+            (3, "#t"),
+            (4, "#f"),
+            (5, "#\\a"),
+            (6, "#(1 2)"),
+            (7, "# @param inside"),
+            (8, "value"),
+            (9, ":end"),
+            (11, ":lisp"),
+            (12, "#t"),
+            (13, ""),
+            (15, ":lisp"),
+            (16, "#t"),
+            (17, ":lisp"),
+        ]
+        .into_iter()
+        .map(|(n, line)| (n, line.to_string()))
+        .collect::<Vec<_>>()
+    );
+    assert!(ikigai_engine::Script::parse(":lisp\n{missing}\n:end\n").is_err());
+}
+
 // --- parameters --------------------------------------------------------------------------
 
 #[test]

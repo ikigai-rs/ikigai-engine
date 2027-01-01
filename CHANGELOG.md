@@ -16,6 +16,9 @@ covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` 
 A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
 unchanged.
 
+Scripts now keep lines beginning with `#` inside `:lisp` blocks, so Lisp booleans,
+characters and vectors reach the evaluator. `#` comments still work outside blocks.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

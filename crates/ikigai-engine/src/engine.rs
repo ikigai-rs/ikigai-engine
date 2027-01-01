@@ -5205,6 +5205,28 @@ mod tests {
     }
 
     #[test]
+    fn script_lisp_block_preserves_hash_boolean() {
+        let engine = Engine::new(Kernel::with_meta_renderer(
+            Arc::new(ikigai_lisp::space()),
+            Arc::new(JsonRenderer),
+        ));
+        let single = output(engine.eval("(if #t 1 2)")).unwrap();
+        let run = engine.run_script(":lisp\n(if\n#t\n1 2)\n:end\n", &Default::default());
+        assert!(run.succeeded(), "{:?}", run.error);
+        let block = run
+            .actions
+            .into_iter()
+            .filter_map(|(_, action)| match action {
+                Action::Output(entry) => Some(entry.result),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+            .unwrap();
+        assert_eq!(block, single);
+    }
+
+    #[test]
     fn background_read_does_not_enter_lisp_buffer() {
         let engine = lisp_echo_engine();
         engine.eval(":lisp");
