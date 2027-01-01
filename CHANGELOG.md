@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Trace lines label non-Source verbs and show the answer preview only on the matching
+root. Traces from older peers without a verb note leave the verb unstated. The workspace
+now requires ikigai-core 0.5.11, the first version with verb notes. Nothing is persisted;
+each trace is rendered per call.
+
 The engine now refuses a piped or positional value when the target declares a closed
 Source action with no inputs. For example, `source urn:test:fixed hello` now reports
 “urn:test:fixed takes no value.” Call the target without the value or choose one that
