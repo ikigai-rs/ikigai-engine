@@ -3880,8 +3880,10 @@ fn render_cap(cap: &Option<Vec<String>>) -> String {
     }
 }
 
-/// Reconstruct the execution tree from span links. Show the answer on the last
-/// root matching the issued request, or separately when no root can be identified.
+/// Reconstruct the execution tree from span links. Show the answer on the last root with the
+/// issued request's verb and target. An alias records the name it rewrote to, and an older
+/// peer records no verb, so otherwise show it on the one root that could have answered, or on
+/// a line of its own when several could.
 fn render_trace_tree(
     events: &[TraceEvent],
     entries: &[ikigai_core::SpaceEntry],
@@ -3912,11 +3914,15 @@ fn render_trace_tree(
             ikigai_core::Verb::Delete => "delete",
             ikigai_core::Verb::Meta => "meta",
         };
-        roots
+        let exact = roots
             .iter()
             .rev()
-            .find(|event| event.target == target && trace_verb(event) == Some(verb))
-            .map(|event| event.span)
+            .find(|event| event.target == target && trace_verb(event) == Some(verb));
+        let mut possible = roots
+            .iter()
+            .filter(|event| trace_verb(event).is_none_or(|stated| stated == verb));
+        let only = possible.next().filter(|_| possible.next().is_none());
+        exact.or(only).map(|event| event.span)
     });
     let count = roots.len();
     for (idx, root) in roots.into_iter().enumerate() {
@@ -7226,7 +7232,45 @@ mod tests {
             Some((&repr, Verb::Source, "urn:test:x")),
             &mut out,
         );
-        assert_eq!(out, ["urn:test:x   ? · computed · w · —", "→ 1b  x"]);
+        assert_eq!(out, ["urn:test:x   ? · computed · w · —   → 1b  x"]);
+        out.clear();
+        render_trace_tree(
+            &[event(0, "urn:test:x", None), event(1, "urn:test:x", None)],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                "urn:test:x   ? · computed · w · —",
+                "urn:test:x   ? · computed · w · —",
+                "→ 1b  x"
+            ],
+            "two roots could have answered, so neither is said to"
+        );
+        out.clear();
+        render_trace_tree(
+            &[
+                event(0, "urn:test:x", Some("meta")),
+                event(1, "urn:test:y", Some("source")),
+            ],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                "meta urn:test:x   ? · computed · w · —",
+                "urn:test:y   ? · computed · w · —   → 1b  x"
+            ],
+            "an alias records the name it rewrote to"
+        );
         out.clear();
         render_trace_tree(
             &[event(0, "urn:test:x", Some("source"))],
