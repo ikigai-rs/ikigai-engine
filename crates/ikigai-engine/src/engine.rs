@@ -5220,7 +5220,7 @@ mod tests {
                 Action::Output(entry) => Some(entry.result),
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap()
             .unwrap();
         assert_eq!(block, single);
