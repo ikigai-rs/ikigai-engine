@@ -31,9 +31,10 @@
 //!
 //! A script runs another with the `script <iri> [key=value …]` command (ledger #3185), which
 //! the engine dispatches like any other, so a script run as a file accepts every line the REPL
-//! does. It reads the stored script under the session capability, runs its lines as
-//! [`Engine::run_script`] does, and answers their answers one per line; a failing line stops it
-//! and is its error, naming the script and the line.
+//! does. It reads the stored script under the session capability and runs ordinary lines
+//! through [`Engine::eval_background`], leaving the interactive Lisp buffer alone. Its own
+//! `:lisp` … `:end` blocks are evaluated as one program; a second `:lisp` cancels the block.
+//! It answers each line or block in order; a failure names the script and the line.
 
 use std::collections::BTreeMap;
 
@@ -471,9 +472,48 @@ impl Engine {
         lines: Vec<(usize, String)>,
     ) -> Result<String, String> {
         let mut answers = Vec::new();
+        let mut block: Option<(usize, Vec<String>)> = None;
         for (number, line) in lines {
-            // Boxed: a line may itself be a `script` command, so this future may hold itself.
-            match Box::pin(self.eval_async(&line)).await {
+            let text = line.trim();
+            let action = match (text, &mut block) {
+                (":lisp", None) => {
+                    block = Some((number, Vec::new()));
+                    continue;
+                }
+                (":lisp", Some(_)) => {
+                    block = None;
+                    continue;
+                }
+                (":end", None) => {
+                    return Err(format!(
+                        "the script {iri} stopped at line {number}: there is no \
+                        Lisp block to end with `:end`, so remove this line or open a block with \
+                        `:lisp`"
+                    ));
+                }
+                (":end", Some((_, program))) => {
+                    let action = self.eval_lisp_async(&program.join("\n")).await;
+                    block = None;
+                    action
+                }
+                (_, Some((_, program))) => {
+                    if !text.is_empty() {
+                        program.push(text.to_string());
+                    }
+                    continue;
+                }
+                (_, None) => {
+                    if let Some(command @ (":lisp" | ":end")) = text.split_whitespace().next() {
+                        return Err(format!(
+                            "the script {iri} stopped at line {number}: write \
+                            `{command}` on a line by itself"
+                        ));
+                    }
+                    // Boxed: a line may itself be a `script` command, so this future may hold itself.
+                    Box::pin(self.eval_background_async(&line)).await
+                }
+            };
+            match action {
                 Action::Output(entry) => match entry.result {
                     Ok(answer) => answers.push(answer),
                     Err(e) => {
@@ -484,6 +524,12 @@ impl Engine {
                 Action::Quit => break,
                 Action::Clear | Action::Noop => {}
             }
+        }
+        if let Some((start, _)) = block {
+            return Err(format!(
+                "the script {iri} stopped at line {start}: close the open \
+                `:lisp` block with `:end`"
+            ));
         }
         Ok(answers.join("\n"))
     }
