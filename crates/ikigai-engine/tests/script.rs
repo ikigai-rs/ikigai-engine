@@ -543,3 +543,34 @@ fn unmatched_and_non_bare_delimiters_report_the_script_line() {
         assert!(matches!(action, Action::Output(entry) if entry.result == Err(format!("the script {iri} stopped at line 1: {message}"))));
     }
 }
+
+#[test]
+fn nested_scripts_still_enforce_the_depth_limit_and_unwind() {
+    let mut space = EndpointSpace::new();
+    for index in 0..ikigai_engine::script::MAX_DEPTH {
+        let target = format!("urn:t:depth:{index}");
+        let next = format!("script urn:t:depth:{}", index + 1);
+        space = space.bind(
+            Exact::new(target),
+            FnEndpoint::new("depth", move |_: &Invocation<'_>| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    next.as_bytes().to_vec(),
+                ))
+            }),
+        );
+    }
+    let engine = Engine::new(Arc::new(Kernel::new(Arc::new(space))));
+    for _ in 0..2 {
+        match engine.eval_background("script urn:t:depth:0") {
+            Action::Output(entry) => assert!(
+                entry
+                    .result
+                    .unwrap_err()
+                    .contains("would run scripts more than 16 deep"),
+                "depth limit should refuse the next script"
+            ),
+            _ => panic!("expected depth refusal"),
+        }
+    }
+}
