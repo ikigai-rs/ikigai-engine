@@ -18,3 +18,8 @@ serde_json = { workspace = true }
 # Async `issue_as_async` on the Resolver trait, so the engine can drive a stage on
 # the scheduler (a spawned branch parks rather than blocking a worker).
 async-trait = "0.1"
+
+[dev-dependencies]
+# The `Failover` a `--prefer` mount is composed with (in ikigai-embedded), so a test can
+# show a mount's refusal does not fall back to the local name (ledger #5658).
+ikigai-throttle = "0.8"

@@ -8,6 +8,14 @@ Source action with no inputs. For example, `source urn:test:fixed hello` now rep
 accepts it. If the engine cannot read the contract, it still sends the value to `in`
 and reports that the contract was unavailable.
 
+A mount now refuses a request whose time is pinned, for example
+`source urn:far:time:now as-of=2020-01-01T09:21:00Z`. Before, the peer answered with its
+live time and nothing said so. The refusal is `unsupported`, names the mount and the
+name, and says to read it without `as-of=` or from a kernel that serves it itself. This
+covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` (a Meta).
+A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
+unchanged.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

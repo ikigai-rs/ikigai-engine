@@ -294,7 +294,7 @@ impl RemoteSpace {
 }
 
 impl Space for RemoteSpace {
-    fn resolve(&self, request: &Request, _scope: &Scope) -> Resolution {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
         // Capture the whole request (target + verb + args) so the endpoint forwards
         // it verbatim; the caller's capability arrives via the Invocation on invoke.
         // The constructor, not the literal: `Resolved` grows fields (`canonical` at
@@ -317,8 +317,9 @@ impl Space for RemoteSpace {
             contract: None,
             contracts: Arc::clone(&self.contracts),
             clock: self.clock.clone(),
+            refused: None,
         }
-        .resolution(request)
+        .resolution(request, scope)
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
@@ -365,6 +366,35 @@ struct ForwardingEndpoint {
     /// retains its stamping clock. See
     /// [`default_clock`].
     clock: Option<Arc<dyn Clock>>,
+    /// The refusal of a `Meta` resolved with a pinned time (ledger #5658), which
+    /// [`meta_failure`](Endpoint::meta_failure) answers. See [`refuse_pinned_time`].
+    refused: Option<Error>,
+}
+
+/// The refusal a mount gives a request whose time is pinned (ledger #5658):
+/// [`Error::Unsupported`], naming the mount and the request's local name.
+///
+/// ★ **A pinned time does not cross a mount, yet.** A temporal corridor's clock is held in
+/// THIS process, and no wire version carries it, so the peer would resolve the request at
+/// its own live time and the answer would come back looking like the pinned one. Measured
+/// with ikigai 0.8.2: `source urn:far:time:now as-of=2020-01-01T09:21:00Z` through a mount
+/// printed the peer's current time. Until contexts cross (the contexts design: a request
+/// carries the NAMES of its contexts and the peer uses its own definitions), the mount
+/// refuses instead. The class is permanent, so a `--prefer` failover does not answer the
+/// local name in the peer's place.
+fn refuse_pinned_time(origin: Option<&str>, target: &str) -> Error {
+    let mount = match origin {
+        Some(origin) => format!("the mount of {origin}"),
+        None => "a mounted peer".to_string(),
+    };
+    Error::Unsupported {
+        verb: None,
+        detail: format!(
+            "`{target}` is served by {mount}, which cannot read it at a pinned time: the peer \
+             would answer with its live time. Read it without `as-of=`, or from a kernel that \
+             serves it itself."
+        ),
+    }
 }
 
 /// What forwarding a `Meta` to the peer said about a mounted name.
@@ -431,8 +461,15 @@ impl ForwardingEndpoint {
     /// is returned by [`Endpoint::meta_failure`], including a remembered failure during
     /// the [`DescribeHealth`] cooldown. Catalog walks still get the placeholder from
     /// [`Endpoint::describe`].
-    fn resolution(mut self, request: &Request) -> Resolution {
-        if request.verb == Verb::Meta {
+    fn resolution(mut self, request: &Request, scope: &Scope) -> Resolution {
+        if request.verb == Verb::Meta && scope.clock().is_some() {
+            // A pinned time is refused before the peer is asked (ledger #5658): the
+            // kernel answers a `Meta` from `meta_failure`, so the refusal lives there.
+            self.refused = Some(refuse_pinned_time(
+                self.origin.as_deref(),
+                request.target.as_str(),
+            ));
+        } else if request.verb == Verb::Meta {
             // ★ A `Meta` is the "describe it NOW" operation, so it never takes the memo's
             // word for it — it refreshes the memo instead (see `ContractMemo`).
             let target = self.request.target.as_str().to_string();
@@ -505,6 +542,19 @@ impl ForwardingEndpoint {
         Ok(request)
     }
 
+    /// Refuse the forward when the invocation's time is pinned (ledger #5658): the wire
+    /// carries no clock, so the peer would answer at its live time. See
+    /// [`refuse_pinned_time`]. Checked before anything is read or sent.
+    fn refuse_if_pinned(&self, inv: &Invocation<'_>) -> Result<(), Error> {
+        if inv.clock_pinned() {
+            return Err(refuse_pinned_time(
+                self.origin.as_deref(),
+                inv.request.target.as_str(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Stop trusting the memoized contract for this name when the peer REFUSED the forward:
     /// a `Denied` the local floor did not predict, or an `Unresolved` for a name it was
     /// described under, means the peer's contract may no longer be the one held here.
@@ -552,6 +602,9 @@ impl ForwardingEndpoint {
 #[async_trait]
 impl Endpoint for ForwardingEndpoint {
     fn meta_failure(&self) -> Option<Error> {
+        if let Some(refused) = &self.refused {
+            return Some(refused.clone());
+        }
         match &self.contract {
             Some(Contract::Unavailable(ContractFailure::Transport(error))) => Some(error.clone()),
             _ => None,
@@ -564,6 +617,7 @@ impl Endpoint for ForwardingEndpoint {
         // Failover above this mount can act on it, not a blanket permanent failure.
         // The run's context rides along (wire v9): what is left of its retry pool and its
         // deadline, so the peer bounds this sub-request by the run the door minted here.
+        self.refuse_if_pinned(inv)?;
         let run = RunContext::of(inv);
         let request = self.wire_request(inv).await?;
         if inv.trace_span().is_none() {
@@ -592,6 +646,7 @@ impl Endpoint for ForwardingEndpoint {
     /// mount as the peer produced it instead of being collected here. The kernel calls this,
     /// and collects under the run's byte pool only when its caller asked for bytes.
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        self.refuse_if_pinned(inv)?;
         let run = RunContext::of(inv);
         let request = self.wire_request(inv).await?;
         if inv.trace_span().is_none() {
@@ -1299,7 +1354,7 @@ impl MountedRemote {
 }
 
 impl Space for MountedRemote {
-    fn resolve(&self, request: &Request, _scope: &Scope) -> Resolution {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
         // The mount's own status resource, claimed OUTSIDE the prefix on purpose: it must
         // not be forwarded (the peer it describes is the one that is not answering), and
         // it must not sit inside a namespace the peer owns, where a real remote resource
@@ -1355,8 +1410,9 @@ impl Space for MountedRemote {
             contract: None,
             contracts: Arc::clone(&self.contracts),
             clock: self.clock.clone(),
+            refused: None,
         }
-        .resolution(request)
+        .resolution(request, scope)
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
@@ -4341,5 +4397,256 @@ mod tests {
                 answer.map(|a| String::from_utf8_lossy(&a.bytes).into_owned())
             );
         }
+    }
+
+    // ---- A pinned time does not cross a mount (ledger #5658) --------------------------------
+
+    /// What the peer's kernel clock reads: its LIVE time.
+    const PEER_LIVE: u64 = 2_000;
+    /// The instant a pinned request asks for.
+    const PINNED: u64 = 1_000;
+
+    /// An endpoint that answers the time its invocation reads, in milliseconds.
+    fn clock_reader(name: &'static str) -> FnEndpoint {
+        FnEndpoint::new(name, |inv| {
+            let millis = inv.now().map_or(0, |time| time.as_millis());
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                millis.to_string().into_bytes(),
+            ))
+        })
+        .with_description(
+            Description::new(name)
+                .verb(Verb::Source)
+                .output("text/plain"),
+        )
+    }
+
+    /// A peer kernel whose clock reads [`PEER_LIVE`], binding a clock reader at `name`.
+    fn peer_with_a_clock(name: &str) -> Arc<Kernel> {
+        let space = EndpointSpace::new().bind(Exact::new(name), clock_reader("time-now"));
+        Arc::new(
+            Kernel::with_meta_renderer(Arc::new(space), Arc::new(JsonMeta))
+                .with_clock(Arc::new(ikigai_core::FixedClock::at(PEER_LIVE))),
+        )
+    }
+
+    /// The chain `as-of=` builds: a temporal corridor pinned at [`PINNED`].
+    fn pinned_at_then() -> Scope {
+        Scope::empty().with_named_at(
+            Iri::parse("urn:ctx:time:then").unwrap(),
+            Arc::new(EndpointSpace::new()),
+            Arc::new(ikigai_core::FixedClock::at(PINNED)),
+        )
+    }
+
+    fn time_now(target: &str) -> Request {
+        Request::new(Verb::Source, Iri::parse(target).unwrap())
+    }
+
+    /// The refusal a mount gives a pinned time: `Unsupported`, naming the mount and the
+    /// request's local name, and saying the peer would answer with its live time.
+    fn assert_refused_pinned<T>(answer: Result<T, Error>, target: &str, what: &str)
+    where
+        T: std::fmt::Debug,
+    {
+        match answer {
+            Err(Error::Unsupported { detail, .. }) => {
+                for needle in ["test://peer", target, "live time", "as-of="] {
+                    assert!(detail.contains(needle), "{what}: names {needle}: {detail}");
+                }
+            }
+            other => panic!("{what}: a pinned time must be refused, got {other:?}"),
+        }
+    }
+
+    /// ★ Ledger #5658, the two commands of 7.1 through an ALIAS mount (`--mount urn:far:=…`).
+    /// Before the fix the pinned read answered [`PEER_LIVE`], the peer's live time, and nothing
+    /// said so. With no pin it answers as before.
+    #[test]
+    fn an_alias_mount_refuses_a_pinned_time_and_answers_a_live_one() {
+        let peer = peer_with_a_clock("urn:time:now");
+        let local = Kernel::new(Arc::new(MountedRemote::new(
+            Arc::new(Forwarding(peer)),
+            "urn:far:",
+            "test://peer",
+        )))
+        .with_clock(Arc::new(ikigai_core::FixedClock::at(PEER_LIVE)));
+        let cap = Capability::root();
+
+        // The local control: the same clock reader here answers the pinned instant.
+        let here = Kernel::new(Arc::new(
+            EndpointSpace::new().bind(Exact::new("urn:time:now"), clock_reader("time-now")),
+        ))
+        .with_clock(Arc::new(ikigai_core::FixedClock::at(PEER_LIVE)));
+        let pinned_here =
+            block_on(here.issue_in(time_now("urn:time:now"), &cap, pinned_at_then())).unwrap();
+        assert_eq!(pinned_here.bytes, PINNED.to_string().as_bytes());
+
+        let pinned = block_on(local.issue_in(time_now("urn:far:time:now"), &cap, pinned_at_then()));
+        assert_refused_pinned(
+            pinned.map(|answer| String::from_utf8_lossy(&answer.bytes).into_owned()),
+            "urn:far:time:now",
+            "alias mount",
+        );
+
+        let live = block_on(local.issue(time_now("urn:far:time:now"), &cap))
+            .expect("with no pin the mount answers as before");
+        assert_eq!(live.bytes, PEER_LIVE.to_string().as_bytes());
+    }
+
+    /// The same through an OVERRIDE mount (`--override urn:peer:=…`), composed before a local
+    /// space that binds the same name: the refusal is the mount's, and the local name never
+    /// answers in its place.
+    #[test]
+    fn an_override_mount_refuses_a_pinned_time_and_answers_a_live_one() {
+        let peer = peer_with_a_clock("urn:peer:time:now");
+        let local_binding = EndpointSpace::new().bind(
+            Exact::new("urn:peer:time:now"),
+            FnEndpoint::new("local", |_inv| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    b"local".to_vec(),
+                ))
+            }),
+        );
+        let local = Kernel::new(Arc::new(ikigai_core::Fallback::new(vec![
+            Arc::new(MountedRemote::overriding(
+                Arc::new(Forwarding(peer)),
+                "urn:peer:",
+                "test://peer",
+            )) as Arc<dyn Space>,
+            Arc::new(local_binding),
+        ])));
+        let cap = Capability::root();
+
+        let pinned =
+            block_on(local.issue_in(time_now("urn:peer:time:now"), &cap, pinned_at_then()));
+        assert_refused_pinned(
+            pinned.map(|answer| String::from_utf8_lossy(&answer.bytes).into_owned()),
+            "urn:peer:time:now",
+            "override mount",
+        );
+
+        let live = block_on(local.issue(time_now("urn:peer:time:now"), &cap))
+            .expect("with no pin the mount answers as before");
+        assert_eq!(live.bytes, PEER_LIVE.to_string().as_bytes());
+    }
+
+    /// The same through a PREFER mount: `ikigai-embedded` composes `--prefer` as a
+    /// [`Failover`](ikigai_throttle::Failover) over `[mount, local]`, which advances to the
+    /// local name on a transient failure. The refusal is permanent, so it must not fall back
+    /// to the local name as if the peer had none.
+    #[test]
+    fn a_prefer_mount_refuses_a_pinned_time_without_falling_back_to_the_local_name() {
+        let peer = peer_with_a_clock("urn:peer:time:now");
+        let local_binding = EndpointSpace::new().bind(
+            Exact::new("urn:peer:time:now"),
+            FnEndpoint::new("local", |_inv| {
+                Ok(Representation::new(
+                    ReprType::new("text/plain"),
+                    b"local".to_vec(),
+                ))
+            }),
+        );
+        let local = Kernel::new(Arc::new(ikigai_throttle::Failover::new(vec![
+            Arc::new(MountedRemote::overriding(
+                Arc::new(Forwarding(peer)),
+                "urn:peer:",
+                "test://peer",
+            )) as Arc<dyn Space>,
+            Arc::new(local_binding),
+        ])));
+        let cap = Capability::root();
+
+        let pinned =
+            block_on(local.issue_in(time_now("urn:peer:time:now"), &cap, pinned_at_then()));
+        assert_refused_pinned(
+            pinned.map(|answer| String::from_utf8_lossy(&answer.bytes).into_owned()),
+            "urn:peer:time:now",
+            "prefer mount",
+        );
+
+        let live = block_on(local.issue(time_now("urn:peer:time:now"), &cap))
+            .expect("with no pin the mount answers as before");
+        assert_eq!(
+            live.bytes,
+            PEER_LIVE.to_string().as_bytes(),
+            "the peer, not the local name"
+        );
+    }
+
+    /// A streamed read is refused the same way, on the body path, before the peer is asked.
+    #[test]
+    fn a_mount_refuses_a_pinned_time_on_the_body_path() {
+        let (peer, made) = chunked_peer();
+        let local = mounting(Arc::new(StreamingPeer(Forwarding(peer))));
+        let cap = Capability::root();
+        let pinned = block_on(local.issue_body_with(
+            stream_read(),
+            &cap,
+            ikigai_core::BodyIssue::new().in_scope(pinned_at_then()),
+        ));
+        assert_refused_pinned(pinned.map(|_| "a body"), "urn:peer:stream", "streamed read");
+        assert_eq!(
+            made.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the peer produced nothing"
+        );
+
+        let live = block_on(local.issue_body(stream_read(), &cap))
+            .expect("with no pin the stream crosses as before");
+        assert_eq!(chunks_of(live.bytes).len(), CHUNKS);
+    }
+
+    /// A `Meta` of a mounted name with a pinned time is refused too, with the same sentence;
+    /// with no pin it answers the peer's contract as before.
+    #[test]
+    fn a_mount_refuses_a_pinned_meta_and_describes_a_live_one() {
+        let peer = peer_with_a_clock("urn:peer:time:now");
+        let local = Kernel::with_meta_renderer(
+            Arc::new(MountedRemote::overriding(
+                Arc::new(Forwarding(peer)),
+                "urn:peer:",
+                "test://peer",
+            )),
+            Arc::new(JsonMeta),
+        );
+        let cap = Capability::root();
+        let meta = || {
+            Request::new(Verb::Meta, Iri::parse("urn:peer:time:now").unwrap())
+                .with_arg("as", ArgRef::Inline(b"application/json".to_vec()))
+        };
+
+        let pinned = block_on(local.issue_in(meta(), &cap, pinned_at_then()));
+        assert_refused_pinned(
+            pinned.map(|answer| String::from_utf8_lossy(&answer.bytes).into_owned()),
+            "urn:peer:time:now",
+            "Meta",
+        );
+
+        let live = block_on(local.issue(meta(), &cap)).expect("with no pin a Meta describes");
+        let description: Description = serde_json::from_slice(&live.bytes).unwrap();
+        assert_eq!(description.id, "time-now");
+    }
+
+    /// A bare [`RemoteSpace`] has no origin label, and still refuses a pinned time.
+    #[test]
+    fn a_remote_space_refuses_a_pinned_time() {
+        let peer = peer_with_a_clock("urn:time:now");
+        let local = Kernel::new(Arc::new(RemoteSpace::new(Arc::new(Forwarding(peer)))));
+        let cap = Capability::root();
+        match block_on(local.issue_in(time_now("urn:time:now"), &cap, pinned_at_then())) {
+            Err(Error::Unsupported { detail, .. }) => {
+                assert!(detail.contains("live time"), "{detail}");
+                assert!(detail.contains("urn:time:now"), "{detail}");
+            }
+            other => panic!(
+                "a pinned time must be refused: {:?}",
+                other.map(|a| a.bytes)
+            ),
+        }
+        let live = block_on(local.issue(time_now("urn:time:now"), &cap)).unwrap();
+        assert_eq!(live.bytes, PEER_LIVE.to_string().as_bytes());
     }
 }
