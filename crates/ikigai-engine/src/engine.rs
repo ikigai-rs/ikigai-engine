@@ -2684,6 +2684,7 @@ impl Engine {
         // The returned request is also the identity the trace must describe.
         let request = self.prepare_request(request, false).await;
         let iri = request.target.clone();
+        let verb = request.verb;
         let capability = self.capability.borrow().clone();
         // A scoped (non-root) session annotates each node with the authority it ran
         // under — `cap ✓` on success, `cap ✗` on a denial; a root session has nothing
@@ -2744,7 +2745,7 @@ impl Engine {
                         &entries,
                         scoped,
                         defaults,
-                        Some(&representation),
+                        Some((&representation, verb, iri.as_str())),
                         &mut out,
                     );
                 }
@@ -3869,9 +3870,6 @@ impl Tracer for TraceCollector {
     }
 }
 
-/// Reconstruct the execution tree from recorded events — linked by each event's
-/// `(span, parent)` — and render it. The root is the invocation with no parent (the
-/// traced request itself); `repr` is the assembled result, shown on that root line.
 /// Render a node's authority for a trace line: `root` (full), `∅` (no scopes), or
 /// the comma-joined scope set.
 fn render_cap(cap: &Option<Vec<String>>) -> String {
@@ -3882,12 +3880,16 @@ fn render_cap(cap: &Option<Vec<String>>) -> String {
     }
 }
 
+/// Reconstruct the execution tree from span links. Show the answer on the last root with the
+/// issued request's verb and target. An alias records the name it rewrote to, and an older
+/// peer records no verb, so otherwise show it on the one root that could have answered, or on
+/// a line of its own when several could.
 fn render_trace_tree(
     events: &[TraceEvent],
     entries: &[ikigai_core::SpaceEntry],
     scoped: bool,
     defaults: bool,
-    repr: Option<&Representation>,
+    answer: Option<(&Representation, ikigai_core::Verb, &str)>,
     out: &mut Vec<String>,
 ) {
     // children[parent span] → child events; roots have no parent. Ordered by span
@@ -3904,6 +3906,24 @@ fn render_trace_tree(
         kids.sort_by_key(|event| event.span);
     }
     roots.sort_by_key(|event| event.span);
+    let answer_span = answer.and_then(|(_, verb, target)| {
+        let verb = match verb {
+            ikigai_core::Verb::Source => "source",
+            ikigai_core::Verb::Sink => "sink",
+            ikigai_core::Verb::Exists => "exists",
+            ikigai_core::Verb::Delete => "delete",
+            ikigai_core::Verb::Meta => "meta",
+        };
+        let exact = roots
+            .iter()
+            .rev()
+            .find(|event| event.target == target && trace_verb(event) == Some(verb));
+        let mut possible = roots
+            .iter()
+            .filter(|event| trace_verb(event).is_none_or(|stated| stated == verb));
+        let only = possible.next().filter(|_| possible.next().is_none());
+        exact.or(only).map(|event| event.span)
+    });
     let count = roots.len();
     for (idx, root) in roots.into_iter().enumerate() {
         render_trace_event(
@@ -3913,13 +3933,29 @@ fn render_trace_tree(
             scoped,
             defaults,
             None,
-            repr,
+            answer
+                .filter(|_| Some(root.span) == answer_span)
+                .map(|(repr, _, _)| repr),
             String::new(),
             true,
             idx + 1 == count,
             out,
         );
     }
+    if answer_span.is_none() {
+        if let Some((repr, _, _)) = answer {
+            let text = String::from_utf8_lossy(&repr.bytes);
+            out.push(format!("→ {}b  {}", repr.bytes.len(), preview_of(&text)));
+        }
+    }
+}
+
+fn trace_verb(event: &TraceEvent) -> Option<&str> {
+    event
+        .notes
+        .iter()
+        .find(|(key, _)| key == ikigai_core::VERB_NOTE)
+        .map(|(_, value)| value.as_str())
 }
 
 /// Render one recorded invocation and recurse into the sub-requests it issued.
@@ -3946,7 +3982,11 @@ fn render_trace_event(
     } else {
         "├─ "
     };
-    let label = short_iri(&event.target);
+    let name = short_iri(&event.target);
+    let label = match trace_verb(event) {
+        Some(verb) if verb != "source" => format!("{verb} {name}"),
+        _ => name,
+    };
     let endpoint = Iri::parse(&event.target)
         .map(|iri| endpoint_name(entries, &iri))
         .unwrap_or_else(|_| "?".to_string());
@@ -3981,7 +4021,9 @@ fn render_trace_event(
     let rendered: Vec<String> = event
         .notes
         .iter()
-        .filter(|(key, _)| defaults || key != ikigai_core::DEFAULTED_NOTE)
+        .filter(|(key, _)| {
+            key != ikigai_core::VERB_NOTE && (defaults || key != ikigai_core::DEFAULTED_NOTE)
+        })
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     let notes = if rendered.is_empty() {
@@ -7071,6 +7113,237 @@ mod tests {
     }
 
     #[test]
+    fn trace_single_source_keeps_the_complete_transcript() {
+        #[derive(Default)]
+        struct OneSource(Mutex<Option<Arc<dyn Tracer>>>);
+        impl Resolver for OneSource {
+            fn issue(
+                &self,
+                request: Request,
+            ) -> Result<(Representation, ikigai_resolve::CacheStatus), ikigai_core::Error>
+            {
+                if let Some(tracer) = &*self.0.lock().unwrap() {
+                    tracer.record(TraceEvent {
+                        target: request.target.to_string(),
+                        thread: "w".into(),
+                        started: None,
+                        ended: None,
+                        cache_hit: false,
+                        span: 0,
+                        parent: None,
+                        capability: None,
+                        notes: vec![(ikigai_core::VERB_NOTE.into(), "source".into())],
+                    });
+                }
+                Ok((
+                    Representation::new(ReprType::new("text/plain"), b"x".to_vec()),
+                    ikigai_resolve::CacheStatus::Miss,
+                ))
+            }
+            fn set_tracer(&self, tracer: Arc<dyn Tracer>) {
+                *self.0.lock().unwrap() = Some(tracer);
+            }
+            fn clear_tracer(&self) {
+                *self.0.lock().unwrap() = None;
+            }
+            fn is_cached(&self, _: &Request, _: &Capability) -> bool {
+                false
+            }
+            fn entries(&self) -> Option<Vec<ikigai_core::SpaceEntry>> {
+                None
+            }
+        }
+        let engine = Engine::new(OneSource::default());
+        let text = output(engine.eval("trace urn:test:x")).unwrap();
+        assert_eq!(text, "trace  urn:test:x\n  client      ikigai repl  ·  capability: root (full authority)\n  transport   embedded · in-process\n\nurn:test:x   ? · computed · w · —   → 1b  x");
+    }
+
+    #[test]
+    fn trace_resolver_extra_meta_does_not_get_the_answer() {
+        struct ExtraMeta(Arc<Kernel>);
+        impl Resolver for ExtraMeta {
+            fn issue(
+                &self,
+                request: Request,
+            ) -> Result<(Representation, ikigai_resolve::CacheStatus), ikigai_core::Error>
+            {
+                let kernel = Arc::clone(&self.0);
+                std::thread::spawn(move || {
+                    if request.verb == Verb::Source {
+                        let _ = kernel.issue(Request::new(Verb::Meta, request.target.clone()));
+                    }
+                    kernel.issue(request)
+                })
+                .join()
+                .unwrap()
+            }
+            fn set_tracer(&self, tracer: Arc<dyn Tracer>) {
+                self.0.set_tracer(tracer);
+            }
+            fn clear_tracer(&self) {
+                self.0.clear_tracer();
+            }
+            fn is_cached(&self, _: &Request, _: &Capability) -> bool {
+                false
+            }
+            fn entries(&self) -> Option<Vec<ikigai_core::SpaceEntry>> {
+                None
+            }
+        }
+        let engine = Engine::new(ExtraMeta(Arc::new(select_kernel())));
+        let text = output(engine.eval("trace urn:test:lenient")).unwrap();
+        let rows: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("urn:test:lenient") && !line.starts_with("trace  "))
+            .collect();
+        assert_eq!(rows.len(), 2, "{text}");
+        assert!(
+            rows[0].starts_with("meta ") && !rows[0].contains('→'),
+            "{text}"
+        );
+        assert!(
+            rows[1].starts_with("urn:test:lenient") && rows[1].contains('→'),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn trace_old_peer_and_last_matching_root() {
+        let event = |span, target: &str, verb: Option<&str>| TraceEvent {
+            target: target.into(),
+            thread: "w".into(),
+            started: None,
+            ended: None,
+            cache_hit: false,
+            span,
+            parent: None,
+            capability: None,
+            notes: verb
+                .map(|v| vec![(ikigai_core::VERB_NOTE.into(), v.into())])
+                .unwrap_or_default(),
+        };
+        let repr = Representation::new(ReprType::new("text/plain"), b"x".to_vec());
+        let mut out = Vec::new();
+        render_trace_tree(
+            &[event(0, "urn:test:x", None)],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(out, ["urn:test:x   ? · computed · w · —   → 1b  x"]);
+        out.clear();
+        render_trace_tree(
+            &[event(0, "urn:test:x", None), event(1, "urn:test:x", None)],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                "urn:test:x   ? · computed · w · —",
+                "urn:test:x   ? · computed · w · —",
+                "→ 1b  x"
+            ],
+            "two roots could have answered, so neither is said to"
+        );
+        out.clear();
+        render_trace_tree(
+            &[
+                event(0, "urn:test:x", Some("meta")),
+                event(1, "urn:test:y", Some("source")),
+            ],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                "meta urn:test:x   ? · computed · w · —",
+                "urn:test:y   ? · computed · w · —   → 1b  x"
+            ],
+            "an alias records the name it rewrote to"
+        );
+        out.clear();
+        render_trace_tree(
+            &[event(0, "urn:test:x", Some("source"))],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert_eq!(out, ["urn:test:x   ? · computed · w · —   → 1b  x"]);
+        out.clear();
+        render_trace_tree(
+            &[
+                event(0, "urn:test:x", Some("source")),
+                event(1, "urn:test:y", Some("source")),
+                event(2, "urn:test:x", Some("source")),
+            ],
+            &[],
+            false,
+            false,
+            Some((&repr, Verb::Source, "urn:test:x")),
+            &mut out,
+        );
+        assert!(
+            !out[0].contains('→') && !out[1].contains('→') && out[2].contains('→'),
+            "{out:#?}"
+        );
+    }
+
+    #[test]
+    fn trace_distinguishes_verbs_and_only_the_answering_root_has_preview() {
+        let event = |span, parent, verb: &str| TraceEvent {
+            target: "urn:test:item".to_string(),
+            thread: "w".to_string(),
+            started: None,
+            ended: None,
+            cache_hit: false,
+            span,
+            parent,
+            capability: None,
+            notes: vec![("verb".to_string(), verb.to_string())],
+        };
+        let events = vec![
+            event(0, None, "meta"),
+            event(1, None, "source"),
+            event(2, Some(1), "sink"),
+            event(3, Some(1), "delete"),
+        ];
+        let repr = Representation::new(ReprType::new("text/plain"), b"answer".to_vec());
+        let mut out = Vec::new();
+        render_trace_tree(
+            &events,
+            &[],
+            false,
+            false,
+            Some((&repr, ikigai_core::Verb::Source, "urn:test:item")),
+            &mut out,
+        );
+        assert!(
+            out[0].starts_with("meta urn:test:item") && !out[0].contains("→"),
+            "{out:#?}"
+        );
+        assert!(
+            out[1].starts_with("urn:test:item")
+                && out[1].contains("→ 6b")
+                && !out[1].contains("verb="),
+            "{out:#?}"
+        );
+        assert!(out[2].starts_with("├─ sink urn:test:item"), "{out:#?}");
+        assert!(out[3].starts_with("└─ delete urn:test:item"), "{out:#?}");
+    }
+
+    #[test]
     fn a_hop_that_changes_authority_is_annotated() {
         use ikigai_core::Time;
         // A root under full authority with a child resolved under a *narrower* one —
@@ -7088,7 +7361,13 @@ mod tests {
                 notes: Vec::new(),
             };
         let events = vec![
-            ev("urn:local:mount", 0, None, None),
+            {
+                let mut event = ev("urn:local:mount", 0, None, None);
+                event
+                    .notes
+                    .push((ikigai_core::VERB_NOTE.into(), "source".into()));
+                event
+            },
             ev(
                 "urn:remote:leaf",
                 1,
@@ -7098,7 +7377,14 @@ mod tests {
         ];
         let repr = Representation::new(ReprType::new("text/plain"), b"x".to_vec());
         let mut out = Vec::new();
-        render_trace_tree(&events, &[], false, false, Some(&repr), &mut out);
+        render_trace_tree(
+            &events,
+            &[],
+            false,
+            false,
+            Some((&repr, ikigai_core::Verb::Source, "urn:local:mount")),
+            &mut out,
+        );
 
         // The root stays uncluttered; the child, whose authority differs, names it.
         assert!(!out[0].contains("· cap"), "root uncluttered: {out:#?}");
@@ -7179,14 +7465,27 @@ mod tests {
             };
         let events = vec![
             ev("urn:test:upper", "ikigai-sched-0", 4, Some(3), true), // grandchild, out of order
-            ev("urn:test:compose", "main", 0, None, false),
+            {
+                let mut event = ev("urn:test:compose", "main", 0, None, false);
+                event
+                    .notes
+                    .push((ikigai_core::VERB_NOTE.into(), "source".into()));
+                event
+            },
             ev("urn:demo:wrap", "ikigai-sched-1", 1, Some(0), false),
             ev("urn:demo:greet", "ikigai-sched-2", 2, Some(0), false),
             ev("urn:data:about", "ikigai-sched-0", 3, Some(0), false),
         ];
         let repr = Representation::new(ReprType::new("text/plain"), b"assembled".to_vec());
         let mut out = Vec::new();
-        render_trace_tree(&events, &[], false, false, Some(&repr), &mut out);
+        render_trace_tree(
+            &events,
+            &[],
+            false,
+            false,
+            Some((&repr, ikigai_core::Verb::Source, "urn:test:compose")),
+            &mut out,
+        );
 
         // Root first, carrying the assembled result and its worker/timing.
         assert!(out[0].contains("urn:test:compose"), "{out:#?}");

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**A trace line says when a step is not a read** (ledger #4742): `meta urn:iki:fn:toUpper …`,
+`sink …`, `delete …` and `exists …`. The answer's preview is on the line of the request that
+made it, not on every top line. If several could have made it, the preview has a line of its
+own. A step from an older peer states no verb. An ordinary trace of one read looks as before.
+The workspace now requires ikigai-core 0.5.11, the first version with verb notes.
+
 The engine now refuses a piped or positional value when the target declares a closed
 Source action with no inputs. For example, `source urn:test:fixed hello` now reports
 “urn:test:fixed takes no value.” Call the target without the value or choose one that
