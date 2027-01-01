@@ -16,6 +16,10 @@ covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` 
 A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
 unchanged.
 
+Stored scripts invoked by `script` now run without changing an open interactive Lisp
+buffer. Their own `:lisp` through `:end` blocks evaluate as a single program, and
+unmatched block delimiters report the script and line.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.
