@@ -3,10 +3,12 @@
 //! A script is the lines a person would type at the REPL, run in file order, with three
 //! additions:
 //!
-//! * **Comments.** A line whose first non-blank character is `#` is a comment, so a `#!`
+//! * **Comments.** Outside a Lisp block, a line whose first non-blank character is `#` is
+//!   a comment, so a `#!`
 //!   first line (a shebang) is one too. A `#` anywhere else keeps its meaning
 //!   (`in=#243` still sends `#243`). [`Engine::eval`] skips such a line as well, so a file
 //!   replayed through the shell (`ikigai --quiet < file`) reads its comments the same way.
+//!   Inside a `:lisp` block, lines beginning with `#` are Lisp source.
 //! * **Parameters.** `# @param <name>` or `# @param <name> = <default>` declares one, and a
 //!   line uses it as `{name}`, the capture spelling of name templates. A name is an
 //!   identifier (`^[A-Za-z_][A-Za-z0-9_-]*$`, the pattern of a plan's `ik:inputName`). An
@@ -14,7 +16,8 @@
 //!   default must be given; a parameter the script does not declare is refused by name.
 //!   A doubled brace is template text, not a parameter: `{{` through the next `}}` is copied
 //!   as it is (ledger #3186), so a script that writes a template (`$h{{mag}}`) carries its
-//!   placeholders through untouched.
+//!   placeholders through untouched. Parameter substitution also applies inside Lisp blocks;
+//!   declarations there are Lisp source, not script declarations.
 //! * **Stop on error.** The run stops at the first line that fails and reports that line's
 //!   number and error ([`ScriptError`]); a host exits non-zero on it.
 //!
@@ -31,9 +34,10 @@
 //!
 //! A script runs another with the `script <iri> [key=value …]` command (ledger #3185), which
 //! the engine dispatches like any other, so a script run as a file accepts every line the REPL
-//! does. It reads the stored script under the session capability, runs its lines as
-//! [`Engine::run_script`] does, and answers their answers one per line; a failing line stops it
-//! and is its error, naming the script and the line.
+//! does. It reads the stored script under the session capability and runs ordinary lines
+//! through [`Engine::eval_background`], leaving the interactive Lisp buffer alone. Its own
+//! `:lisp` … `:end` blocks are evaluated as one program; a second `:lisp` cancels the block.
+//! It answers each line or block in order; a failure names the script and the line.
 
 use std::collections::BTreeMap;
 
@@ -127,9 +131,19 @@ impl Script {
     pub fn parse(text: &str) -> Result<Script, ScriptError> {
         let mut params: Vec<Param> = Vec::new();
         let mut lines = Vec::new();
+        let mut in_lisp = false;
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
+            let trimmed = line.trim();
+            if in_lisp {
+                lines.push((number, line.to_string()));
+                if trimmed == ":end" || trimmed == ":lisp" {
+                    in_lisp = false;
+                }
+                continue;
+            }
             if !is_comment(line) {
+                in_lisp = trimmed == ":lisp";
                 lines.push((number, line.to_string()));
                 continue;
             }
@@ -400,29 +414,7 @@ impl Engine {
             Ok(lines) => lines,
             Err(error) => return refused(error),
         };
-        let mut actions = Vec::new();
-        for (number, line) in lines {
-            let action = self.eval_async(&line).await;
-            let failed = match &action {
-                Action::Output(entry) => entry.result.as_ref().err().cloned(),
-                _ => None,
-            };
-            let quit = matches!(action, Action::Quit);
-            actions.push((number, action));
-            if let Some(message) = failed {
-                return ScriptRun {
-                    actions,
-                    error: Some(at(number, message)),
-                };
-            }
-            if quit {
-                break;
-            }
-        }
-        ScriptRun {
-            actions,
-            error: None,
-        }
+        self.run_script_lines(lines).await
     }
 }
 
@@ -462,30 +454,92 @@ impl Engine {
             .map_err(|error| format!("the script {iri}: {error}"))?;
         self.scripts.borrow_mut().push(iri.clone());
         let _running = Running(&self.scripts);
-        self.run_script_lines(&iri, lines).await
-    }
-
-    async fn run_script_lines(
-        &self,
-        iri: &str,
-        lines: Vec<(usize, String)>,
-    ) -> Result<String, String> {
+        let run = self.run_script_lines(lines).await;
         let mut answers = Vec::new();
-        for (number, line) in lines {
-            // Boxed: a line may itself be a `script` command, so this future may hold itself.
-            match Box::pin(self.eval_async(&line)).await {
-                Action::Output(entry) => match entry.result {
-                    Ok(answer) => answers.push(answer),
-                    Err(e) => {
-                        return Err(format!("the script {iri} stopped at line {number}: {e}"))
+        for (_, action) in run.actions {
+            match action {
+                Action::Output(entry) => {
+                    if let Ok(answer) = entry.result {
+                        answers.push(answer);
                     }
-                },
+                }
                 Action::Help => answers.push(HELP.to_string()),
-                Action::Quit => break,
-                Action::Clear | Action::Noop => {}
+                Action::Quit | Action::Clear | Action::Noop => {}
             }
         }
+        if let Some(error) = run.error {
+            return Err(format!(
+                "the script {iri} stopped at line {}: {}",
+                error.line.expect("script execution errors name a line"),
+                error.message
+            ));
+        }
         Ok(answers.join("\n"))
+    }
+
+    async fn run_script_lines(&self, lines: Vec<(usize, String)>) -> ScriptRun {
+        let mut actions = Vec::new();
+        let mut block: Option<(usize, Vec<String>)> = None;
+        for (number, line) in lines {
+            let text = line.trim();
+            let action = match (text, &mut block) {
+                (":lisp", None) => {
+                    block = Some((number, Vec::new()));
+                    continue;
+                }
+                (":lisp", Some(_)) => {
+                    block = None;
+                    continue;
+                }
+                (":end", None) => {
+                    return ScriptRun {
+                        actions,
+                        error: Some(at(number, "there is no Lisp block to end with `:end`, so remove this line or open a block with `:lisp`")),
+                    };
+                }
+                (":end", Some((_, program))) => {
+                    let action = self.eval_lisp_async(&program.join("\n")).await;
+                    block = None;
+                    action
+                }
+                (_, Some((_, program))) => {
+                    if !text.is_empty() {
+                        program.push(text.to_string());
+                    }
+                    continue;
+                }
+                (_, None) => {
+                    if let Some(command @ (":lisp" | ":end")) = text.split_whitespace().next() {
+                        return ScriptRun {
+                            actions,
+                            error: Some(at(
+                                number,
+                                format!("write `{command}` on a line by itself"),
+                            )),
+                        };
+                    }
+                    // Boxed because a script command can recursively run another script.
+                    Box::pin(self.eval_background_async(&line)).await
+                }
+            };
+            let failed = match &action {
+                Action::Output(entry) => entry.result.as_ref().err().cloned(),
+                _ => None,
+            };
+            let quit = matches!(action, Action::Quit);
+            actions.push((number, action));
+            if let Some(message) = failed {
+                return ScriptRun {
+                    actions,
+                    error: Some(at(number, message)),
+                };
+            }
+            if quit {
+                break;
+            }
+        }
+        let error = block.map(|(start, _)| at(start, "close the open `:lisp` block with `:end`"));
+        ScriptRun { actions, error }
     }
 }
 
