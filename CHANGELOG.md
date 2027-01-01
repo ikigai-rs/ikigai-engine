@@ -16,6 +16,19 @@ covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` 
 A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
 unchanged.
 
+A mount now bounds how many copies of one request it forwards at once for one caller: 8
+by default (`MountedRemote::forwards_per_request`, the host setting
+`mount.forwards.per_request`; `0` removes the bound). The ninth copy is refused at once with
+`retry-after` and no delay, in a sentence that names the request's name, the mount, the bound
+and the setting. Another caller, another name, or the same name with other arguments is not
+affected. This ends a loop between two hosts that mount each other's names: `source`,
+`describe` and `list` of a looping name now end with the refusal instead of waiting for a
+transport deadline. A mount's contract read (`Meta`) and its listing count under the same
+bound. A `retry-after` from the peer's `Meta` is passed on as the answer, not recorded as
+silence. A mount given its transport's deadline (`MountedRemote::call_deadline`) sends it as
+the time left when the run has none, so the peer stops by the time this side stops waiting. A
+run with its own deadline keeps it. Wire v9; older peers answer as before.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

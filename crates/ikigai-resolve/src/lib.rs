@@ -262,6 +262,10 @@ pub struct RemoteSpace {
     contracts: Arc<ContractMemo>,
     /// What the contract memo measures its TTL on. See [`default_clock`].
     clock: Option<Arc<dyn Clock>>,
+    /// See [`FORWARDS_PER_REQUEST`].
+    forwards: Arc<ForwardBound>,
+    /// See [`MountedRemote::call_deadline`].
+    call_deadline: Option<std::time::Duration>,
 }
 
 impl RemoteSpace {
@@ -272,7 +276,21 @@ impl RemoteSpace {
             names: RemoteNames::new(),
             contracts: Arc::new(ContractMemo::new(CONTRACT_TTL)),
             clock: default_clock(),
+            forwards: ForwardBound::new(FORWARDS_PER_REQUEST),
+            call_deadline: None,
         }
+    }
+
+    /// See [`MountedRemote::forwards_per_request`].
+    pub fn forwards_per_request(mut self, limit: usize) -> Self {
+        self.forwards = ForwardBound::new(limit);
+        self
+    }
+
+    /// See [`MountedRemote::call_deadline`].
+    pub fn call_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.call_deadline = Some(deadline);
+        self
     }
 
     /// Measure the contract TTL on `clock` (builder): give it the clock the host gave its
@@ -318,6 +336,8 @@ impl Space for RemoteSpace {
             contracts: Arc::clone(&self.contracts),
             clock: self.clock.clone(),
             refused: None,
+            forwards: Arc::clone(&self.forwards),
+            call_deadline: self.call_deadline,
         }
         .resolution(request, scope)
     }
@@ -369,6 +389,11 @@ struct ForwardingEndpoint {
     /// The refusal of a `Meta` resolved with a pinned time (ledger #5658), which
     /// [`meta_failure`](Endpoint::meta_failure) answers. See [`refuse_pinned_time`].
     refused: Option<Error>,
+    /// The mount's count of forwards in flight per caller and request, shared by every
+    /// endpoint it hands out. See [`FORWARDS_PER_REQUEST`].
+    forwards: Arc<ForwardBound>,
+    /// The mount's call deadline, sent as the time left when the run has none.
+    call_deadline: Option<std::time::Duration>,
 }
 
 /// The refusal a mount gives a request whose time is pinned (ledger #5658):
@@ -394,6 +419,131 @@ fn refuse_pinned_time(origin: Option<&str>, target: &str) -> Error {
              would answer with its live time. Read it without `as-of=`, or from a kernel that \
              serves it itself."
         ),
+    }
+}
+
+/// How many copies of ONE request a mount forwards at once for ONE caller (ledger #5604):
+/// the default of `mount.forwards.per_request`. The ninth is refused at once.
+///
+/// ★ **This is what ends a loop between two hosts that mount each other.** A loop is the
+/// same request, from the same caller, nested: one more copy in flight at every lap. So the
+/// bound is keyed on the principal of the capability the mount forwards under and the
+/// request's [`Request::id`] (verb, target and arguments), and it refuses only the same
+/// caller's ninth concurrent copy of one request. Another caller, another name, and the
+/// same name with another argument each have their own count. A ring that changes its
+/// arguments at every lap is not caught here; it ends at the call deadline.
+pub const FORWARDS_PER_REQUEST: usize = 8;
+
+/// What a mount's bound counts: one forwarded request, or the listing it asks its peer for.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Forwarded {
+    Request(ikigai_core::RequestId),
+    Listing,
+}
+
+/// The mount's count of forwards in flight, per caller and request. See
+/// [`FORWARDS_PER_REQUEST`]. Shared by every endpoint the mount hands out.
+struct ForwardBound {
+    /// `0` removes the bound.
+    limit: usize,
+    in_flight: Mutex<HashMap<(Option<String>, Forwarded), usize>>,
+}
+
+/// One forward's place under the bound, given back when the forward answers or fails.
+struct ForwardSlot {
+    bound: Arc<ForwardBound>,
+    key: (Option<String>, Forwarded),
+}
+
+impl Drop for ForwardSlot {
+    fn drop(&mut self) {
+        let mut in_flight = self
+            .bound
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = in_flight.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                in_flight.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl ForwardBound {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(ForwardBound {
+            limit,
+            in_flight: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Take a place for one forward of `what` under `capability`, or refuse it with
+    /// [`Error::RetryAfter`] and no delay when this caller already has `limit` copies of it in
+    /// flight. `target` is the name as the caller wrote it, for the sentence.
+    fn take(
+        self: &Arc<Self>,
+        capability: &Capability,
+        what: Forwarded,
+        target: &str,
+        origin: Option<&str>,
+    ) -> Result<Option<ForwardSlot>, Error> {
+        if self.limit == 0 {
+            return Ok(None);
+        }
+        let key = (capability.principal().map(str::to_string), what);
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = in_flight.entry(key.clone()).or_insert(0);
+        if *count >= self.limit {
+            return Err(refuse_past_the_bound(self.limit, origin, target, &key.1));
+        }
+        *count += 1;
+        Ok(Some(ForwardSlot {
+            bound: Arc::clone(self),
+            key,
+        }))
+    }
+}
+
+/// The refusal past [`FORWARDS_PER_REQUEST`]: [`Error::RetryAfter`] with no delay, so no
+/// retry overlay sends it again into a loop and the caller owns the wait. It names the
+/// request, the bound and its setting, and when it ends.
+fn refuse_past_the_bound(
+    limit: usize,
+    origin: Option<&str>,
+    target: &str,
+    what: &Forwarded,
+) -> Error {
+    let mount = match origin {
+        Some(origin) => format!("the mount of {origin}"),
+        None => "a mounted peer".to_string(),
+    };
+    let request = match what {
+        Forwarded::Request(_) => format!("this request for {target}"),
+        Forwarded::Listing => "a listing".to_string(),
+    };
+    // No closing period: a host adds its own punctuation after an error's text.
+    Error::RetryAfter {
+        delay: None,
+        detail: format!(
+            "this host is already forwarding {request} {limit} times for this caller \
+             through {mount}, and one more is refused until one of them answers (the bound \
+             is mount.forwards.per_request; two hosts that mount each other reach it)"
+        ),
+    }
+}
+
+/// The run a mount sends its peer: the invocation's, with the mount's own call deadline as
+/// the time left when the run has none (ledger #5604), so work the caller gave up on stops
+/// on the peer by the same instant instead of running to each hop's own deadline.
+fn run_with_deadline(run: RunContext, call_deadline: Option<std::time::Duration>) -> RunContext {
+    RunContext {
+        time_left: run.time_left.or(call_deadline),
+        ..run
     }
 }
 
@@ -555,6 +705,17 @@ impl ForwardingEndpoint {
         Ok(())
     }
 
+    /// One place under the mount's bound on forwards for this invocation's caller and this
+    /// request (ledger #5604), or the refusal past it. See [`FORWARDS_PER_REQUEST`].
+    fn take_forward(&self, inv: &Invocation<'_>) -> Result<Option<ForwardSlot>, Error> {
+        self.forwards.take(
+            inv.capability,
+            Forwarded::Request(self.request.id()),
+            inv.request.target.as_str(),
+            self.origin.as_deref(),
+        )
+    }
+
     /// Stop trusting the memoized contract for this name when the peer REFUSED the forward:
     /// a `Denied` the local floor did not predict, or an `Unresolved` for a name it was
     /// described under, means the peer's contract may no longer be the one held here.
@@ -568,7 +729,30 @@ impl ForwardingEndpoint {
     fn lookup(&self) -> Result<Description, Lookup> {
         let meta = Request::new(Verb::Meta, self.request.target.clone())
             .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
-        match self.resolver.issue_as(meta, &Capability::root()) {
+        // ★ The describe counts under the key of the forward it describes for (ledger
+        // #5604): the principal it is sent under (root, so the socket's own caller) and the
+        // id of the request this endpoint forwards. A `Meta` is resolved, and a contract
+        // read, with no invocation in hand (`Space::resolve` and `Endpoint::describe` carry
+        // no capability and no run), so the caller's principal and the caller's run are not
+        // known here: the mount's call deadline goes as the time left instead.
+        let capability = Capability::root();
+        let _slot = match self.forwards.take(
+            &capability,
+            Forwarded::Request(self.request.id()),
+            self.request.target.as_str(),
+            self.origin.as_deref(),
+        ) {
+            Ok(slot) => slot,
+            Err(refused) => return Err(Lookup::Unavailable(ContractFailure::Transport(refused))),
+        };
+        let run = run_with_deadline(RunContext::default(), self.call_deadline);
+        let answer = if run.carries_context() {
+            self.resolver.issue_as_in_run(meta, &capability, &run)
+        } else {
+            // Nothing to carry: the same call as before the bound.
+            self.resolver.issue_as(meta, &capability)
+        };
+        match answer {
             Ok((repr, _status)) => serde_json::from_slice::<Description>(&repr.bytes).map_err(
                 // The shape that cost a day: a peer below `ikigai-vocab` 0.1.47 has no
                 // JSON Meta renderer, answers `as=application/json` with the canonical
@@ -584,6 +768,12 @@ impl ForwardingEndpoint {
             ),
             // The peer's own words for "nothing binds that name here".
             Err(Error::Unresolved(_)) => Err(Lookup::Unbound),
+            // A peer's bound on forwards (ledger #5604), or any other "not now": passed on
+            // as the answer to a `Meta`, so a loop's refusal reaches the caller, and not
+            // counted as silence, because the peer answered.
+            Err(error @ Error::RetryAfter { .. }) => {
+                Err(Lookup::Unavailable(ContractFailure::Transport(error)))
+            }
             Err(error) if is_transport_failure(&error) => {
                 // Silence here is the same silence an enumeration would meet, so it counts
                 // against the same health — one row's timeout spares every later row.
@@ -618,7 +808,9 @@ impl Endpoint for ForwardingEndpoint {
         // The run's context rides along (wire v9): what is left of its retry pool and its
         // deadline, so the peer bounds this sub-request by the run the door minted here.
         self.refuse_if_pinned(inv)?;
-        let run = RunContext::of(inv);
+        // Held until the peer answers: one place under the bound (ledger #5604).
+        let _slot = self.take_forward(inv)?;
+        let run = run_with_deadline(RunContext::of(inv), self.call_deadline);
         let request = self.wire_request(inv).await?;
         if inv.trace_span().is_none() {
             let result = self.resolver.issue_as_in_run(request, inv.capability, &run);
@@ -647,7 +839,9 @@ impl Endpoint for ForwardingEndpoint {
     /// and collects under the run's byte pool only when its caller asked for bytes.
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>, Error> {
         self.refuse_if_pinned(inv)?;
-        let run = RunContext::of(inv);
+        // Held until the peer answers: one place under the bound (ledger #5604).
+        let _slot = self.take_forward(inv)?;
+        let run = run_with_deadline(RunContext::of(inv), self.call_deadline);
         let request = self.wire_request(inv).await?;
         if inv.trace_span().is_none() {
             let result = self
@@ -1227,6 +1421,10 @@ pub struct MountedRemote {
     contracts: Arc<ContractMemo>,
     /// The clock for contracts and new silence records. See [`default_clock`].
     clock: Option<Arc<dyn Clock>>,
+    /// The forwards in flight per caller and request. See [`FORWARDS_PER_REQUEST`].
+    forwards: Arc<ForwardBound>,
+    /// See [`call_deadline`](Self::call_deadline).
+    call_deadline: Option<std::time::Duration>,
 }
 
 /// How a mount relates the local namespace to the remote one.
@@ -1262,6 +1460,8 @@ impl MountedRemote {
             health: Arc::new(DescribeHealth::default()),
             contracts: Arc::new(ContractMemo::new(CONTRACT_TTL)),
             clock: default_clock(),
+            forwards: ForwardBound::new(FORWARDS_PER_REQUEST),
+            call_deadline: None,
         }
     }
 
@@ -1282,7 +1482,28 @@ impl MountedRemote {
             health: Arc::new(DescribeHealth::default()),
             contracts: Arc::new(ContractMemo::new(CONTRACT_TTL)),
             clock: default_clock(),
+            forwards: ForwardBound::new(FORWARDS_PER_REQUEST),
+            call_deadline: None,
         }
+    }
+
+    /// How many copies of one request this mount forwards at once for one caller (builder;
+    /// default [`FORWARDS_PER_REQUEST`], the host setting `mount.forwards.per_request`).
+    /// One more is refused at once with [`Error::RetryAfter`] and no delay. `0` removes the
+    /// bound. Call it at construction, like [`sharing`](Self::sharing).
+    pub fn forwards_per_request(mut self, limit: usize) -> Self {
+        self.forwards = ForwardBound::new(limit);
+        self
+    }
+
+    /// The deadline of one call through this mount's transport (builder; the host passes
+    /// the one its transport enforces). A forward whose run has no deadline sends this as
+    /// its time left (wire v9 `time_left_ms`), so the peer stops the work by the instant
+    /// this side stops waiting. A run with its own deadline keeps it. Without this, a run
+    /// with no deadline sends none, as before.
+    pub fn call_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.call_deadline = Some(deadline);
+        self
     }
 
     /// Share this mount's peer-health record through `peers` (builder), so every mount of
@@ -1329,6 +1550,11 @@ impl MountedRemote {
     /// not loud, it is noise that gets filtered out. Keyed by (prefix, reason), so a peer
     /// that later fails differently still says so.
     fn unenumerated(&self, reason: &str) -> SpaceEntry {
+        self.unenumerated_past(reason, "`describe.timeout` (seconds, config home)")
+    }
+
+    /// [`unenumerated`](Self::unenumerated), naming `bound` as the bound that was reached.
+    fn unenumerated_past(&self, reason: &str, bound: &str) -> SpaceEntry {
         let once = format!("{}\u{1}{reason}", self.prefix);
         let first = {
             static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -1341,8 +1567,7 @@ impl MountedRemote {
             eprintln!(
                 "ikigai: {} did not answer an enumeration — {reason}. The resources under \
                  `{}` are missing from this catalog and manifold; they are unknown, not \
-                 absent. `source {}` says so, and `describe.timeout` (seconds, config home) \
-                 is the bound that was reached.",
+                 absent. `source {}` says so, and {bound} is the bound that was reached.",
                 self.origin,
                 self.prefix,
                 mount_status_iri(&self.prefix)
@@ -1411,6 +1636,8 @@ impl Space for MountedRemote {
             contracts: Arc::clone(&self.contracts),
             clock: self.clock.clone(),
             refused: None,
+            forwards: Arc::clone(&self.forwards),
+            call_deadline: self.call_deadline,
         }
         .resolution(request, scope)
     }
@@ -1421,6 +1648,23 @@ impl Space for MountedRemote {
         if let Some(error) = self.health.failing() {
             return Some(vec![self.unenumerated(&error.to_string())]);
         }
+        // A listing is bounded like a forward (ledger #5604): two hosts that mount each
+        // other's prefix would otherwise list each other without end. A refusal says so in
+        // the mount's row, and is not a silence: the peer's health is untouched.
+        let _slot = match self.forwards.take(
+            &Capability::root(),
+            Forwarded::Listing,
+            &self.prefix,
+            Some(&self.origin),
+        ) {
+            Ok(slot) => slot,
+            Err(refused) => {
+                return Some(vec![self.unenumerated_past(
+                    &refused.to_string(),
+                    "`mount.forwards.per_request`",
+                )])
+            }
+        };
         let entries = match self.resolver.try_entries() {
             Ok(Some(entries)) => {
                 self.health.clear();
