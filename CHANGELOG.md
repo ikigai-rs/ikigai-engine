@@ -16,6 +16,9 @@ covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` 
 A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
 unchanged.
 
+Intray now marks every take as unsafe to resend. If a reply is lost, a retry can
+take the next tuple or the next match. Taking by ID again cannot recover the lost reply.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.

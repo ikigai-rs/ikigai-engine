@@ -206,3 +206,38 @@ fn take_declares_content() {
         take.inputs.iter().map(|i| &i.name).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn take_meta_declares_resend_unsafe() {
+    let k = kernel(&scratch("take-meta"));
+    let meta = block_on(k.issue(Request::new(Verb::Meta, iri("urn:space:q")), &all())).unwrap();
+    let description: serde_json::Value = serde_json::from_slice(&meta.bytes).unwrap();
+    let take = description["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|action| action["verb"] == "Delete")
+        .expect("the space declares a take");
+    assert_eq!(take["resend"], "unsafe");
+}
+
+// Model a link that loses the first successful reply. Published throttle 0.8.0
+// retries Delete on the verb alone, so use core's contract-aware retry decision.
+fn retry_after_lost_reply(k: &Kernel, request: Request) -> Result<Representation, Error> {
+    let contract = k.describe(&request.target).unwrap();
+    block_on(k.issue(request.clone(), &all()))?;
+    if contract.may_resend(request.verb, |name| request.args.contains_key(name)) {
+        block_on(k.issue(request, &all()))
+    } else {
+        Err(Error::Timeout("lost reply".into()))
+    }
+}
+
+#[test]
+fn a_lost_take_reply_leaves_the_second_tuple_pending() {
+    let k = kernel(&scratch("take-lost-reply"));
+    let (second, _, _) = two_tuples(&k);
+    let answer = retry_after_lost_reply(&k, Request::new(Verb::Delete, iri("urn:space:q")));
+    assert_eq!(inbox(&k), vec![second]);
+    assert!(matches!(answer, Err(Error::Timeout(_))), "{answer:?}");
+}

@@ -1887,6 +1887,9 @@ impl Endpoint for SpaceEndpoint {
             )
             .action(
                 ActionSpec::new(Verb::Delete)
+                    // A repeat can pop the next tuple or the next match. An id
+                    // selects content, but cannot replay a lost take reply.
+                    .resend_unsafe()
                     .summary("take — atomically remove a tuple and return it (by id, by match, or any)")
                     .input(name())
                     .input(
