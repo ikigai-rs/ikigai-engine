@@ -27,7 +27,14 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   (`src/config.rs`, starting `ikigai:`).
 - **Resolver refusals** (`crates/ikigai-resolve/src/lib.rs`, `home.rs`): error text returned to
   the host, including a mount's refusal of a pinned time (`refuse_pinned_time`), which names
-  the mount and the name, says the peer would answer with its live time, and says what to do.
+  the mount and the name, says the peer would answer with its live time, and says what to do;
+  and a mount's refusal past its bound on forwards (`refuse_past_the_bound`), which names the
+  request's name, the mount, the bound as a number and its setting `mount.forwards.per_request`,
+  says when one more will be accepted, and names the likely cause (two hosts that mount each
+  other). A listing refused by the bound writes the mount's one stderr line naming that setting
+  instead of `describe.timeout`. The stderr line for a contract read that was refused ("not
+  now") gives no advice about a Meta renderer, which cannot be its cause
+  (`no_contract_line`).
 - **Intray diagnostics** (`crates/ikigai-intray/src/lib.rs`): lines on stderr, each starting
   `ikigai-intray:`, when a reactor loses its lease or stops watching, a note cannot be written,
   or an interrupted tuple is recovered; and the errors its verbs return.
@@ -80,6 +87,8 @@ behavior, not how a host renders or announces the output.
 | Sealed-session login and logout refusal | Pass | `crates/ikigai-engine/src/engine.rs`: `a_sealed_session_refuses_login_and_logout_and_keeps_its_capability`, run by the command above. Checks the refusal and retained capability, not its announcement by a host. |
 | Script failure line and recursive-script refusal | Pass | `crates/ikigai-engine/tests/script.rs`: `a_failing_line_of_a_stored_script_stops_both_and_names_its_line` and `a_script_that_runs_itself_is_stopped`, run by the command above. Pins the script, line and recursion chain in these cases. |
 | Mount refusal of a pinned time names the mount, the name and what to do | Pass | `crates/ikigai-resolve/src/lib.rs`: `an_alias_mount_refuses_a_pinned_time_and_answers_a_live_one`, `an_override_mount_refuses_a_pinned_time_and_answers_a_live_one`, `a_prefer_mount_refuses_a_pinned_time_without_falling_back_to_the_local_name`, `a_mount_refuses_a_pinned_time_on_the_body_path` and `a_mount_refuses_a_pinned_meta_and_describes_a_live_one`, run by `cargo test --workspace --all-features` on 2027-01-01 (ledger #5658). Pins the origin, the name, "live time" and `as-of=` in the text; not how a host presents it. |
+| Mount refusal past the bound on forwards names the name, the bound, its setting and when it ends | Pass | `crates/ikigai-resolve/tests/forward_bound.rs`: `a_source_of_a_looping_name_ends_with_the_refusal_within_a_second`, `a_meta_of_a_looping_name_ends_with_the_refusal_within_a_second`, `the_ninth_concurrent_copy_by_one_caller_is_refused_and_the_eighth_is_not` and `the_bound_is_settable_and_zero_removes_it`, run by `cargo test --workspace` on 2027-01-01 (ledger #5604). Pins the name, "8 times" (or the set number) and `mount.forwards.per_request` in the text; not how a host presents it. The listing's stderr line is not captured by a test. |
+| Contract-unavailable stderr line gives Meta-renderer advice only where it could be the cause | Pass | `crates/ikigai-resolve/src/lib.rs`: `the_no_contract_line_advises_a_meta_renderer_only_where_it_could_be_the_cause`, run by `cargo test --workspace --all-features` on 2027-01-01 (ledger #5604). Pins the line's text; not how a terminal or host presents stderr. |
 | Command coverage in HELP | Pass | `crates/ikigai-engine/src/engine/why.rs`: `every_command_is_in_help_and_dispatched`, run by the command above. Checks help against dispatch, not reading order or layout. |
 | Repository-wide plain text, no color, terminal escapes or markup | Blocked | Historical source review on 2026-10-31; CI does not repeat that review. No current exhaustive audit or escape scan was run. Resource answers and core views pass through the engine; the tests above cannot establish this for arbitrary output. |
 | Unknown-command, ambiguous-value and parse-error wording, including single-quote hint | Blocked | Historical source review on 2026-10-31; CI does not repeat that review. The current run is not an exhaustive wording evaluation of these paths. |
@@ -134,3 +143,5 @@ through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-en
 | 2026-11-06 | Made unresolved-name upgrade advice conditional on a newer release being available; pinned the wording in an engine unit test. |
 | 2026-11-13 | Recorded current text-test evidence and explicit Pass, Fail and Blocked results; retained historical review and host/assistive-technology gaps. |
 | 2027-01-01 | Listed a mount's refusal of a pinned time among resolver refusals, with its test evidence (ledger #5658). |
+| 2027-01-01 | Listed a mount's refusal past its bound on forwards, with its test evidence (ledger #5604). |
+| 2027-01-01 | Dropped the Meta-renderer advice from the stderr line of a refused contract read, with its test (ledger #5604). |

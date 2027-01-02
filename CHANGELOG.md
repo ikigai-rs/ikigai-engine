@@ -16,6 +16,37 @@ covers alias, `--override` and `--prefer` mounts, streamed reads and `describe` 
 A `--prefer` mount does not fall back to the local name. Reads with no pinned time are
 unchanged.
 
+A mount now bounds how many copies of one request it forwards at once for one caller: 8
+by default (`MountedRemote::forwards_per_request`, the host setting
+`mount.forwards.per_request`; `0` removes the bound). The ninth copy is refused at once with
+`retry-after` and no delay, in a sentence that names the request's name, the mount, the bound
+and the setting. Another caller, another name, or the same name with other arguments is not
+affected. This ends a loop between two hosts that mount each other's names: `source`,
+`describe` and `list` of a looping name now end with the refusal instead of waiting for a
+transport deadline. A mount's contract read (`Meta`) and its listing count under the same
+bound. A `retry-after` from the peer's `Meta` is passed on as the answer, not recorded as
+silence. A mount given its transport's deadline (`MountedRemote::call_deadline`) sends it as
+the time left when the run has none, so the peer stops by the time this side stops waiting. A
+run with its own deadline keeps it. Wire v9; older peers answer as before.
+
+Callers with no principal share one count per request, and a mount's contract read and its
+listing count under root, so every caller's describe of one name shares one count. A
+`--prefer` mount answers a read refused by the bound from the local copy, as it does any
+`retry-after`. A listing refused by the bound refuses every new listing through that mount
+until those in flight have ended, so a loop of listings over the real doors (which list twice
+per lap) stays small. A forward is not sent after its peer answered the contract read with
+`retry-after`: that answer is returned. A forward whose contract read the bound refused, and
+which holds a reference, is refused with the same `retry-after` rather than sent without its
+contract (the reference could go as the document's content where the peer wants its name).
+The placeholder contract of a name whose contract read timed out or was told "not now" (by
+the peer or by the bound), and the `mount-unavailable` row, are never kept by the kernel, so
+a burst that reached the bound, or a peer silent once, leaves no short tool list behind. A
+placeholder for a lasting failure (a peer with no Meta renderer, or one that refuses a name's
+`Meta`) is kept as before, so a catalog read does not ask that peer again for each name. A
+forward's "not now" is returned once: a retry placed directly around the mount calls the peer
+again, unless the request holds a reference. The stderr line for a refused describe no longer
+gives advice about a Meta renderer.
+
 ## 0.8.2
 
 A bare `delete` now works with endpoints that reject undeclared arguments.
