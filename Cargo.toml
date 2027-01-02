@@ -160,7 +160,7 @@ homepage = "https://github.com/ikigai-rs/ikigai-engine"
 # 0.5.7 (ledger #4624): the core 0.5 cascade, 0.5.7 = clean reuse on by default.
 # 0.5.0 changed `Invocation::time_left` to operational time (the kernel's own clock); the
 # resolver's `RunContext` reports it as given. ⚠ `^0.5.7` is also a ceiling below 0.6.0.
-ikigai-core = "0.5.7"
+ikigai-core = "0.5.20"
 # Raised with core, in lockstep. 0.1.70 is the first version carrying the PROCESS vocabulary
 # (`ik:Process`/`ik:Step`/`ik:Argument`/`ik:Fork`, the plan shapes in `SHAPES`, and the
 # `ikigai_vocab::plan` IRI builders) that the engine's `plan.rs` renders and reads; the tests
@@ -178,7 +178,7 @@ ikigai-core = "0.5.7"
 # 0.4.2 moves with core 0.4.2. ⚠ `^0.4.2` is also a ceiling below 0.5.0.
 # 0.5.7 moves with core 0.5.7 (the core 0.5 cascade, 0.5.7 = clean reuse on by default).
 # ⚠ `^0.5.7` is also a ceiling below 0.6.0.
-ikigai-vocab = "0.5.7"
+ikigai-vocab = "0.5.20"
 # Dev-dependency of the engine (its end-to-end tests mount the real file module). 0.1.8 is a
 # SECURITY floor (audit round 3, ledger #856): the jail authorizes the file it actually opens.
 # 0.2.2 was the release on core 0.2 (ledger #2349). 0.4.0 is the release on core 0.3 (ledger
