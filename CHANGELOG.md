@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Transports can override `Resolver::issue_as_async_in_run` to await a forwarded request
+while retaining its capability and run context. Existing transports retain their synchronous
+default. A cold mount still reads its peer's contract synchronously, so this alone does not
+make mounts suitable for a single-threaded browser.
+
 The engine now refuses a piped or positional value when the target declares a closed
 Source action with no inputs. For example, `source urn:test:fixed hello` now reports
 “urn:test:fixed takes no value.” Call the target without the value or choose one that
