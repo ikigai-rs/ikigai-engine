@@ -40,8 +40,9 @@ template](https://github.com/mgifford/ACCESSIBILITY.md) (MIT).
   or an interrupted tuple is recovered; and the errors its verbs return.
 
 Documentation is also read on GitHub or in an editor: the README, this statement, contributor
-instructions and Rust API documentation. No current rendering evaluation of those surfaces
-was performed.
+instructions and Rust API documentation. The asynchronous forward's API documentation and
+changelog describe its remaining synchronous contract lookup; the names documentation links
+to the core types it describes. No current rendering evaluation of those surfaces was performed.
 
 Not this repository's: the screen, prompt, colors and `error:` prefix a host puts around this
 text (the `ikigai` binary's REPLs are ikigai-cli's), and the SVG a `show` command passes on, which
@@ -145,3 +146,4 @@ through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-en
 | 2027-01-01 | Listed a mount's refusal of a pinned time among resolver refusals, with its test evidence (ledger #5658). |
 | 2027-01-01 | Listed a mount's refusal past its bound on forwards, with its test evidence (ledger #5604). |
 | 2027-01-01 | Dropped the Meta-renderer advice from the stderr line of a refused contract read, with its test (ledger #5604). |
+| 2027-01-02 | Documented the asynchronous forward and its synchronous contract lookup; documentation rendering remains unevaluated (ledger #5668). |

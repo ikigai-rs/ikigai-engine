@@ -354,6 +354,15 @@ impl Space for RemoteSpace {
     }
 }
 
+// Clear the transport tracer even if a caller drops an in-flight forward.
+struct ForwardTrace<'a>(&'a dyn Resolver);
+
+impl Drop for ForwardTrace<'_> {
+    fn drop(&mut self) {
+        self.0.clear_tracer();
+    }
+}
+
 /// The endpoint a [`RemoteSpace`] resolves to: on invoke, forward the captured
 /// request to the remote kernel under the invocation's capability (which the
 /// server clamps to its authenticated principal).
@@ -920,7 +929,10 @@ impl Endpoint for ForwardingEndpoint {
         let run = run_with_deadline(RunContext::of(inv), self.call_deadline);
         let request = self.wire_request(inv).await?;
         if inv.trace_span().is_none() {
-            let result = self.resolver.issue_as_in_run(request, inv.capability, &run);
+            let result = self
+                .resolver
+                .issue_as_async_in_run(request, inv.capability, &run)
+                .await;
             self.distrust_on_refusal(&result);
             return result.map(|(representation, _status)| as_held_here(representation));
         }
@@ -931,8 +943,12 @@ impl Endpoint for ForwardingEndpoint {
         // into the tree instead of collapsed to one node.
         let collector = Arc::new(SpanCollector::default());
         self.resolver.set_tracer(collector.clone());
-        let result = self.resolver.issue_as_in_run(request, inv.capability, &run);
-        self.resolver.clear_tracer();
+        let trace = ForwardTrace(self.resolver.as_ref());
+        let result = self
+            .resolver
+            .issue_as_async_in_run(request, inv.capability, &run)
+            .await;
+        drop(trace);
         self.distrust_on_refusal(&result);
         let (representation, _status) = result?;
         inv.record_subtree(collector.take());
@@ -964,11 +980,12 @@ impl Endpoint for ForwardingEndpoint {
         // to record while the body is read.
         let collector = Arc::new(SpanCollector::default());
         self.resolver.set_tracer(collector.clone());
+        let trace = ForwardTrace(self.resolver.as_ref());
         let result = self
             .resolver
             .issue_body_as_in_run(request, inv.capability, &run)
             .await;
-        self.resolver.clear_tracer();
+        drop(trace);
         self.distrust_on_refusal(&result);
         let (representation, _status) = result?;
         inv.record_subtree(collector.take());
@@ -2024,13 +2041,33 @@ pub trait Resolver: Send + Sync {
         self.issue_as(request, capability)
     }
 
+    /// Await a forward with the caller's run context. The default uses the existing
+    /// synchronous forward, preserving its capability and deadline behavior. An async
+    /// transport can override this to park while it waits for its peer. An override must
+    /// carry the capability and run context with the same semantics as
+    /// [`issue_as_in_run`](Resolver::issue_as_in_run). Dropping the future must stop the
+    /// transport's local wait. Wrappers must forward this method to preserve the override.
+    /// A streaming transport should also override
+    /// [`issue_body_as_in_run`](Resolver::issue_body_as_in_run).
+    ///
+    /// This does not make a cold mount entirely asynchronous: mount resolution and
+    /// contract lookup still use synchronous core interfaces.
+    async fn issue_as_async_in_run(
+        &self,
+        request: Request,
+        capability: &Capability,
+        run: &RunContext,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        self.issue_as_in_run(request, capability, run)
+    }
+
     /// [`issue_as_in_run`](Resolver::issue_as_in_run), answering with the peer's body **as
     /// it produced it** (ledger #2287): a buffer, a body that can be read again, or a one-shot
     /// stream, never collected on the way. What a mount's
     /// [`invoke_body`](Endpoint::invoke_body) forwards through, so a peer's streamed reply
     /// passes through the mount, under the same capability and run its `invoke` carries.
     ///
-    /// The default resolves through [`issue_as_in_run`](Resolver::issue_as_in_run) and wraps
+    /// The default resolves through [`issue_as_async_in_run`](Resolver::issue_as_async_in_run) and wraps
     /// the collected answer as [`Body::Bytes`], so a resolver that cannot stream answers a body
     /// request exactly as it answered a bytes one, and inherits that method's refusal of a
     /// capability it cannot carry. The in-process kernel overrides it with
@@ -2043,7 +2080,8 @@ pub trait Resolver: Send + Sync {
         capability: &Capability,
         run: &RunContext,
     ) -> Result<(Representation<Body>, CacheStatus), Error> {
-        self.issue_as_in_run(request, capability, run)
+        self.issue_as_async_in_run(request, capability, run)
+            .await
             .map(|(representation, status)| (representation.into_body(), status))
     }
 
@@ -2579,6 +2617,17 @@ impl<R: Resolver + ?Sized> Resolver for Arc<R> {
     ) -> Result<(Representation, CacheStatus), Error> {
         // Forwarded for the same reason as the chain methods: the default drops the run.
         (**self).issue_as_in_run(request, capability, run)
+    }
+
+    async fn issue_as_async_in_run(
+        &self,
+        request: Request,
+        capability: &Capability,
+        run: &RunContext,
+    ) -> Result<(Representation, CacheStatus), Error> {
+        (**self)
+            .issue_as_async_in_run(request, capability, run)
+            .await
     }
 
     async fn issue_body_as_in_run(
