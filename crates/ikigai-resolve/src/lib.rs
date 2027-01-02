@@ -18,8 +18,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::executor::block_on;
 use ikigai_core::{
+    Absence, ContractCaching, DescribeOutcome, Enumeration, FailureClass, Gap, GapReason,
+    Persistence, Unresolved, UnresolvedReason,
+};
+use ikigai_core::{
     ArgRef, Bindings, Body, BodyIssue, Capability, Clock, Description, Endpoint, Error, Expiry,
-    Grammar, Invocation, Iri, IssueContext, Kernel, Limit, Provenance, Representation, Request,
+    Grammar, Invocation, Iri, IssueContext, Kernel, Provenance, Representation, Request,
     Resolution, Resolved, Scope, Space, SpaceEntry, Time, TraceEvent, Tracer, UncachedReason,
     UriTemplate, Verb,
 };
@@ -255,7 +259,7 @@ pub fn naming_entry<'a>(entries: &'a [SpaceEntry], target: &Iri) -> Option<&'a S
 /// hits (routing is the mount prefix's job); a genuinely-absent remote resource
 /// comes back as an error on invoke, not a resolution miss — except under `Meta`,
 /// which is never invoked, so the peer is asked at resolve time and an absent name
-/// is a hit on ⊥, i.e. `Unresolved` (see `ForwardingEndpoint::resolution`).
+/// answers `Unresolved` (see `ForwardingEndpoint::resolution`).
 pub struct RemoteSpace {
     resolver: Arc<dyn Resolver>,
     names: RemoteNames,
@@ -351,6 +355,22 @@ impl Space for RemoteSpace {
         // A walk describes every row next: read them from the peer (see `ContractMemo`).
         self.contracts.clear();
         Some(entries)
+    }
+
+    /// The listing with its gap (ledger #5549), read through [`Resolver::try_entries`]: a
+    /// failed listing is one [`GapReason::Failed`] gap, a peer that does not enumerate one
+    /// [`GapReason::Opaque`] gap. A bare `RemoteSpace` has no origin to name.
+    fn enumerate(&self) -> Enumeration {
+        match self.resolver.try_entries() {
+            Ok(Some(entries)) => {
+                self.names.refresh(&entries);
+                self.contracts.clear();
+                Enumeration::complete(entries)
+            }
+            Ok(None) => Enumeration::default().with_gap(Gap::new(GapReason::Opaque, None)),
+            Err(error) => Enumeration::default()
+                .with_gap(Gap::new(GapReason::Failed(unresolved_reason(&error)), None)),
+        }
     }
 }
 
@@ -588,13 +608,18 @@ enum Contract {
     /// The peer's own declaration.
     Read(Box<Description>),
     /// The peer did not answer with a contract, for this reason. Not "unbound": a peer
-    /// that says nothing binds the name is [`Lookup::Unbound`], and never gets this far.
+    /// that says nothing binds the name is [`Contract::Unbound`].
     Unavailable(ContractFailure),
+    /// The peer resolves nothing at the name (ledger #5549): the door's outcome is
+    /// `Absent`, bounded like the contract memo, which core answers to a `Meta` as a name
+    /// bound nowhere.
+    Unbound,
 }
 
 enum ContractFailure {
-    /// The peer answered, but its answer did not supply a contract.
-    Answer(String),
+    /// The peer answered, but its answer did not supply a contract: why, and the class a
+    /// door's outcome reports in place of the peer's words (ledger #5549).
+    Answer(String, FailureClass),
     /// The transport failed before the peer could answer.
     Transport(Error),
 }
@@ -614,9 +639,27 @@ impl ContractFailure {
 
     fn reason(&self) -> String {
         match self {
-            Self::Answer(reason) => reason.clone(),
+            Self::Answer(reason, _) => reason.clone(),
             Self::Transport(error) => format!("it refused the Meta request: {error}"),
         }
+    }
+
+    /// The class a door's outcome reports for this failure, never the peer's text.
+    fn unresolved(&self) -> UnresolvedReason {
+        match self {
+            Self::Answer(_, class) => UnresolvedReason::Failed(*class),
+            Self::Transport(error) => unresolved_reason(error),
+        }
+    }
+}
+
+/// The class of `error` as a door's outcome or a listing's gap reports it (ledger #5549):
+/// a deadline is a [`Timeout`](UnresolvedReason::Timeout), anything else is core's
+/// [`FailureClass`] of it. The error's text, which may be the peer's, is not carried.
+fn unresolved_reason(error: &Error) -> UnresolvedReason {
+    match error {
+        Error::Timeout(_) => UnresolvedReason::Timeout,
+        other => UnresolvedReason::Failed(other.class()),
     }
 }
 
@@ -646,19 +689,20 @@ impl ForwardingEndpoint {
     /// [`describe`](Endpoint::describe), which cannot fail. So before ledger #1146 a
     /// `describe` of a mounted name nothing binds printed a "contract unavailable"
     /// placeholder and exited 0, and a script could not tell "not offered" from
-    /// "offered" without parsing prose. The answer is core's own ⊥ — a hit on a
-    /// [`Limit`]'s bottom — so the kernel reports the SAME `Unresolved`, byte for byte,
-    /// that an unbound local name gets, and does not continue outward (an OVERRIDE mount
-    /// must not fall through to a local binding of a name it claims). Every
-    /// `entries → Meta → describe` walk drops a hit on ⊥ too, which mirrors the peer:
-    /// a probe expansion the peer cannot resolve is a row its OWN catalog drops.
+    /// "offered" without parsing prose. The door's outcome is `Absent` (ledger #5549;
+    /// before, a hit on a `Limit`'s ⊥, which stood until the bindings changed), so the
+    /// kernel reports the SAME `Unresolved`, byte for byte, that an unbound local name
+    /// gets, and does not continue outward (an OVERRIDE mount must not fall through to a
+    /// local binding of a name it claims). Every walk drops an absent door too, which
+    /// mirrors the peer: a probe expansion the peer cannot resolve is a row its OWN
+    /// catalog drops. The absence stands for the contract memo's TTL, not until a rebind.
     ///
     /// It costs no round-trip: every caller that `Meta`-resolves describes the hit
     /// next, and the contract read here is what [`describe`](Endpoint::describe)
     /// returns, so the one forward moves from describe to resolve. A transport failure
-    /// is returned by [`Endpoint::meta_failure`], including a remembered failure during
-    /// the [`DescribeHealth`] cooldown. Catalog walks still get the placeholder from
-    /// [`Endpoint::describe`].
+    /// is what [`Endpoint::describe_outcome`] classes, including a remembered failure
+    /// during the [`DescribeHealth`] cooldown. [`Endpoint::describe`] still answers the
+    /// placeholder, for a caller that reads it.
     fn resolution(mut self, request: &Request, scope: &Scope) -> Resolution {
         if request.verb == Verb::Meta && scope.clock().is_some() {
             // A pinned time is refused before the peer is asked (ledger #5658): the
@@ -681,8 +725,13 @@ impl ForwardingEndpoint {
                     self.contract = Some(Contract::Read(Box::new(description)))
                 }
                 Err(Lookup::Unbound) => {
+                    // ★ Not a hit on ⊥ any more (ledger #5549): a ⊥ is absent until the
+                    // bindings change, and the peer's "not found" stands only as long as
+                    // the mount trusts what it read. The door says so itself
+                    // (`describe_outcome`), and core answers the `Meta` with the same
+                    // `Unresolved` an unbound local name gets.
                     self.contracts.forget(&target);
-                    return Limit::new(request.target.as_str()).resolve(request, &Scope::empty());
+                    self.contract = Some(Contract::Unbound);
                 }
                 Err(Lookup::Unavailable(failure)) => {
                     self.contract = Some(Contract::Unavailable(failure))
@@ -827,6 +876,15 @@ impl ForwardingEndpoint {
         }
     }
 
+    /// The outcome of a name the peer resolves nothing at (ledger #5549): absent, for as
+    /// long as the mount trusts a contract it read (see [`CONTRACT_TTL`]).
+    fn unbound(&self) -> DescribeOutcome {
+        DescribeOutcome::Absent(
+            Absence::Unbound,
+            Persistence::For(ContractCaching::MaxAge(self.contracts.ttl)),
+        )
+    }
+
     /// Forward a `Meta` (JSON face) for the target and read the peer's contract.
     fn lookup(&self) -> Result<Description, Lookup> {
         let meta = Request::new(Verb::Meta, self.request.target.clone())
@@ -863,12 +921,16 @@ impl ForwardingEndpoint {
                 // JSON Meta renderer, answers `as=application/json` with the canonical
                 // TURTLE, and the parse fails here — so the media type is named, because
                 // "expected JSON, got text/turtle" is the whole diagnosis.
+                // The same answer comes back next time: a permanent failure.
                 |error| {
-                    Lookup::Unavailable(ContractFailure::Answer(format!(
-                        "its Meta answer is {} ({} byte(s)), not a JSON Description: {error}",
-                        repr.repr_type,
-                        repr.bytes.len()
-                    )))
+                    Lookup::Unavailable(ContractFailure::Answer(
+                        format!(
+                            "its Meta answer is {} ({} byte(s)), not a JSON Description: {error}",
+                            repr.repr_type,
+                            repr.bytes.len()
+                        ),
+                        FailureClass::Permanent,
+                    ))
                 },
             ),
             // The peer's own words for "nothing binds that name here".
@@ -888,9 +950,10 @@ impl ForwardingEndpoint {
                 }
                 Err(Lookup::Unavailable(ContractFailure::Transport(error)))
             }
-            Err(error) => Err(Lookup::Unavailable(ContractFailure::Answer(format!(
-                "it refused the Meta request: {error}"
-            )))),
+            Err(error) => Err(Lookup::Unavailable(ContractFailure::Answer(
+                format!("it refused the Meta request: {error}"),
+                error.class(),
+            ))),
         }
     }
 }
@@ -996,6 +1059,11 @@ impl Endpoint for ForwardingEndpoint {
                 failure.could_be_no_renderer(),
                 failure.is_momentary(),
             ),
+            Some(Contract::Unbound) => (
+                format!("it resolves nothing at `{}`", self.request.target),
+                true,
+                false,
+            ),
             None => {
                 let now = self.now();
                 if let Some(error) = self.health.as_ref().and_then(|health| health.failing()) {
@@ -1043,6 +1111,73 @@ impl Endpoint for ForwardingEndpoint {
             advice,
             momentary,
         )
+    }
+
+    /// Why this door has no description, when it has none (ledger #5549): what core's
+    /// walks, its capability floor, a `Meta` and [`Kernel::describe`] read. The same reads
+    /// as [`describe`](Endpoint::describe), in the same order (the `Meta` resolution's
+    /// answer, the [`DescribeHealth`] cooldown, the [`ContractMemo`], the peer), so one
+    /// silent peer still costs one deadline per walk.
+    ///
+    /// * The contract was read: `Described`.
+    /// * The deadline passed: `Unresolved` with [`UnresolvedReason::Timeout`].
+    /// * The peer resolves nothing at the name: `Absent(Unbound)`, for as long as the
+    ///   mount trusts a contract it read ([`CONTRACT_TTL`] by default).
+    /// * Any other failure: `Unresolved` with its [`FailureClass`], never the peer's text.
+    ///
+    /// No invented row: a silent peer's doors are missing from that read, and the walk
+    /// that met them is not complete.
+    fn describe_outcome(&self) -> DescribeOutcome {
+        let (reason, advice, unresolved) = match &self.contract {
+            Some(Contract::Read(description)) => {
+                return DescribeOutcome::Described((**description).clone())
+            }
+            Some(Contract::Unavailable(failure)) => (
+                failure.reason(),
+                failure.could_be_no_renderer(),
+                failure.unresolved(),
+            ),
+            Some(Contract::Unbound) => return self.unbound(),
+            None => {
+                if let Some(error) = self.health.as_ref().and_then(|health| health.failing()) {
+                    // During the cooldown, the remembered reason.
+                    (error.to_string(), true, unresolved_reason(&error))
+                } else {
+                    let target = self.request.target.as_str();
+                    if let Some(description) = self.contracts.get(target, self.now()) {
+                        return DescribeOutcome::Described(description);
+                    }
+                    match self.lookup() {
+                        Ok(description) => {
+                            self.contracts.put(target, &description, self.now());
+                            return DescribeOutcome::Described(description);
+                        }
+                        Err(Lookup::Unbound) => return self.unbound(),
+                        Err(Lookup::Unavailable(failure)) => (
+                            failure.reason(),
+                            failure.could_be_no_renderer(),
+                            failure.unresolved(),
+                        ),
+                    }
+                }
+            }
+        };
+        say_no_contract(
+            self.origin.as_deref(),
+            self.request.target.as_str(),
+            &reason,
+            advice,
+        );
+        DescribeOutcome::Unresolved(Unresolved::new(unresolved))
+    }
+
+    /// The peer checks every request this door forwards (ledger #5549, core ledger #5554):
+    /// the mount sends the caller's own capability, and the peer's kernel checks it, and
+    /// the arguments, against its live contract. So one slow description does not make
+    /// this kernel refuse the door, and this kernel does not refuse an argument the copy
+    /// of the contract it holds does not declare.
+    fn checks_arguments_remotely(&self) -> bool {
+        true
     }
 }
 
@@ -1140,17 +1275,7 @@ fn unavailable(
     momentary: bool,
 ) -> Description {
     let peer = origin.unwrap_or("a mounted peer");
-    let once = format!("{peer}\u{1}{reason}");
-    let first = {
-        static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-        // A poisoned lock here must not take down a describe: treat it as "already said".
-        SEEN.lock()
-            .map(|mut seen| seen.insert(once))
-            .unwrap_or(false)
-    };
-    if first {
-        eprintln!("{}", no_contract_line(peer, target, reason, advice));
-    }
+    say_no_contract(origin, target, reason, advice);
     let placeholder = Description::new("remote");
     let placeholder = if momentary {
         // ★ Never kept (ledger #5604) when the failure may pass (a bound on forwards reached
@@ -1167,6 +1292,23 @@ fn unavailable(
              placeholder, not the peer's declaration — the actions it really offers are \
              unknown here, and named arguments are not routed."
     ))
+}
+
+/// Write [`no_contract_line`] to stderr, once per (peer, reason) in this process: the one
+/// line both [`unavailable`] and [`ForwardingEndpoint`]'s `describe_outcome` give.
+fn say_no_contract(origin: Option<&str>, target: &str, reason: &str, advice: bool) {
+    let peer = origin.unwrap_or("a mounted peer");
+    let once = format!("{peer}\u{1}{reason}");
+    let first = {
+        static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        // A poisoned lock here must not take down a describe: treat it as "already said".
+        SEEN.lock()
+            .map(|mut seen| seen.insert(once))
+            .unwrap_or(false)
+    };
+    if first {
+        eprintln!("{}", no_contract_line(peer, target, reason, advice));
+    }
 }
 
 /// How long a mount believes that its peer cannot describe itself, before asking again.
@@ -1801,10 +1943,54 @@ impl Space for MountedRemote {
     }
 
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
+        match self.listing() {
+            Listing::Rows(entries) => Some(entries),
+            Listing::Opaque => None,
+            // ★ It should have answered and did not. Returning `None` here is what made a
+            // silent peer read like an empty one; instead the mount contributes exactly
+            // one row, which says whose resources are missing and why.
+            Listing::Failed(_, row) => Some(vec![row]),
+        }
+    }
+
+    /// The listing with its gap (ledger #5549): a listing that fails is ONE
+    /// [`GapReason::Failed`] gap at the mount's origin, classed like a door's outcome and
+    /// with no row, invented or real; a peer that does not enumerate is one
+    /// [`GapReason::Opaque`] gap; a good listing has none. The cooldown and the stderr line
+    /// are [`entries`](Space::entries)' own.
+    fn enumerate(&self) -> Enumeration {
+        let at = Some(self.origin.clone());
+        match self.listing() {
+            Listing::Rows(entries) => Enumeration::complete(entries),
+            Listing::Opaque => Enumeration::default().with_gap(Gap::new(GapReason::Opaque, at)),
+            Listing::Failed(reason, _) => {
+                Enumeration::default().with_gap(Gap::new(GapReason::Failed(reason), at))
+            }
+        }
+    }
+}
+
+/// What a [`MountedRemote`] learned by asking its peer for a listing.
+enum Listing {
+    /// The peer's rows, surfaced under the mount.
+    Rows(Vec<SpaceEntry>),
+    /// The peer does not enumerate.
+    Opaque,
+    /// The listing failed: its class, and the one row [`Space::entries`] answers for it.
+    Failed(UnresolvedReason, SpaceEntry),
+}
+
+impl MountedRemote {
+    /// Ask the peer for its listing, once, under the cooldown and the bound on forwards.
+    /// Reads [`Resolver::try_entries`], so a failed listing is never "does not enumerate".
+    fn listing(&self) -> Listing {
         // A peer already known to be silent is not asked again for the cooldown — a
         // manifold read must cost ONE deadline per unhealthy mount, not one per attempt.
         if let Some(error) = self.health.failing() {
-            return Some(vec![self.unenumerated(&error.to_string())]);
+            return Listing::Failed(
+                unresolved_reason(&error),
+                self.unenumerated(&error.to_string()),
+            );
         }
         // A listing is bounded like a forward (ledger #5604): two hosts that mount each
         // other's prefix would otherwise list each other without end. A refusal says so in
@@ -1817,10 +2003,10 @@ impl Space for MountedRemote {
         ) {
             Ok(slot) => slot,
             Err(refused) => {
-                return Some(vec![self.unenumerated_past(
-                    &refused.to_string(),
-                    "`mount.forwards.per_request`",
-                )])
+                return Listing::Failed(
+                    unresolved_reason(&refused),
+                    self.unenumerated_past(&refused.to_string(), "`mount.forwards.per_request`"),
+                )
             }
         };
         let entries = match self.resolver.try_entries() {
@@ -1832,46 +2018,42 @@ impl Space for MountedRemote {
                 entries
             }
             // The peer does not enumerate at all. Nothing is missing that it would have
-            // named, so there is nothing to say — this is the old `None` and it is right.
-            Ok(None) => return None,
-            // ★ It should have answered and did not. Returning `None` here is what made a
-            // silent peer read like an empty one; instead the mount contributes exactly
-            // one row, which says whose resources are missing and why.
+            // named, so there is nothing to say.
+            Ok(None) => return Listing::Opaque,
             Err(error) => {
                 self.health.record(&error, self.clock.as_ref());
-                return Some(vec![self.unenumerated(&error.to_string())]);
+                return Listing::Failed(
+                    unresolved_reason(&error),
+                    self.unenumerated(&error.to_string()),
+                );
             }
         };
         // Keep the name map current so template probes resolve under real names.
         self.names.refresh(&entries);
-        match self.mode {
+        Listing::Rows(match self.mode {
             // Surface the remote's catalog under the alias, tagged with its origin.
-            MountMode::Alias => Some(
-                entries
-                    .into_iter()
-                    .map(|entry| {
-                        let pattern = entry
-                            .pattern
-                            .strip_prefix("urn:")
-                            .map(|rest| format!("{}{rest}", self.prefix))
-                            .unwrap_or(entry.pattern);
-                        SpaceEntry::new(pattern, entry.endpoint).with_origin(&self.origin)
-                    })
-                    .collect(),
-            ),
+            MountMode::Alias => entries
+                .into_iter()
+                .map(|entry| {
+                    let pattern = entry
+                        .pattern
+                        .strip_prefix("urn:")
+                        .map(|rest| format!("{}{rest}", self.prefix))
+                        .unwrap_or(entry.pattern);
+                    SpaceEntry::new(pattern, entry.endpoint).with_origin(&self.origin)
+                })
+                .collect(),
             // An override claims exactly its namespace: surface the remote's
             // bindings under it, unchanged, so a federated `list` shows the real
             // IRIs (tagged with where they resolve) and nothing outside the prefix.
-            MountMode::Override => Some(
-                entries
-                    .into_iter()
-                    .filter(|entry| entry.pattern.starts_with(&self.prefix))
-                    .map(|entry| {
-                        SpaceEntry::new(entry.pattern, entry.endpoint).with_origin(&self.origin)
-                    })
-                    .collect(),
-            ),
-        }
+            MountMode::Override => entries
+                .into_iter()
+                .filter(|entry| entry.pattern.starts_with(&self.prefix))
+                .map(|entry| {
+                    SpaceEntry::new(entry.pattern, entry.endpoint).with_origin(&self.origin)
+                })
+                .collect(),
+        })
     }
 }
 
@@ -2790,6 +2972,14 @@ mod tests {
                     .collect(),
             )
         }
+
+        fn enumerate(&self) -> ikigai_core::Enumeration {
+            let mut listing = self.inner.enumerate();
+            for entry in &mut listing.entries {
+                *entry = entry.clone().with_origin("test://peer");
+            }
+            listing
+        }
     }
 
     /// A remote kernel with one exact and one template binding, faked at the
@@ -3300,6 +3490,9 @@ mod tests {
         }
     }
 
+    /// A `Meta` through a silent mount is refused in the kernel's own words, of the
+    /// transport error's class (ledger #5549, core ledger #5554): the peer's text is not
+    /// carried, and nothing is rendered in its place.
     #[test]
     fn meta_through_an_unreachable_mount_returns_the_transport_error() {
         let kernel = Kernel::with_meta_renderer(
@@ -3317,8 +3510,8 @@ mod tests {
         let answer = block_on(kernel.issue(request, &Capability::root()));
         assert!(
             matches!(&answer, Err(Error::Unavailable(reason))
-                if reason == "dial test://peer: connection refused"),
-            "expected the original transport error, got {:?}",
+                if reason == "the contract of urn:peer:doc could not be obtained, so nothing was run"),
+            "expected the transport error's class, got {:?}",
             answer
                 .as_ref()
                 .map(|repr| String::from_utf8_lossy(&repr.bytes))
@@ -3344,24 +3537,35 @@ mod tests {
                 meta("urn:peer:doc").with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
             let read_meta =
                 || block_on(kernel.issue(request.clone(), &Capability::root())).unwrap_err();
-            assert_eq!(read_meta(), error);
+            // The kernel's own words, of the error's class (ledger #5549).
+            let classed = Unresolved::new(unresolved_reason(&error)).error(&request.target);
+            assert_eq!(read_meta(), classed);
             assert_eq!(peer.calls(), 1);
 
             clock.advance(DESCRIBE_COOLDOWN - std::time::Duration::from_millis(1));
-            assert_eq!(read_meta(), error);
-            let description = kernel.describe(&request.target).expect("catalog row");
-            assert_eq!(description.title, "contract unavailable");
-            assert!(description.summary.contains(&error.to_string()));
+            assert_eq!(read_meta(), classed);
+            assert!(
+                matches!(
+                    kernel.describe_outcome(&request.target),
+                    DescribeOutcome::Unresolved(unresolved)
+                        if unresolved.reason == unresolved_reason(&error)
+                ),
+                "the remembered reason, during the cooldown"
+            );
             assert_eq!(peer.calls(), 1, "Meta and describe share the cooldown");
 
             assert_eq!(
                 read_as(&kernel, "urn:peer:doc", &Capability::root()).unwrap_err(),
                 error
             );
-            assert_eq!(peer.calls(), 2, "Source still asks the peer");
+            assert_eq!(
+                peer.calls(),
+                2,
+                "Source still asks the peer: the mount's peer checks it"
+            );
 
             clock.advance(std::time::Duration::from_millis(1));
-            assert_eq!(read_meta(), error);
+            assert_eq!(read_meta(), classed);
             assert_eq!(peer.calls(), 3, "Meta dials again at cooldown expiry");
         }
     }
@@ -3391,7 +3595,19 @@ mod tests {
             "test://peer",
         )));
         let iri = ikigai_core::Iri::parse("urn:gk:thing").unwrap();
-        let description = kernel.describe(&iri).expect("a placeholder, not a miss");
+        // The outcome says why, classed (ledger #5549): unknown, not absent.
+        assert!(matches!(
+            kernel.describe_outcome(&iri),
+            DescribeOutcome::Unresolved(unresolved)
+                if unresolved.reason == UnresolvedReason::Failed(FailureClass::Unknown)
+        ));
+        // `describe()` still answers the placeholder it always did.
+        let Resolution::Hit(hit) = MountedRemote::new(Arc::new(Refusing), "urn:gk:", "test://peer")
+            .resolve(&Request::new(Verb::Source, iri), &Scope::empty())
+        else {
+            panic!("a mount always hits");
+        };
+        let description = hit.endpoint.describe();
         assert_eq!(description.id, "remote");
         assert_eq!(description.title, "contract unavailable");
     }
@@ -3770,6 +3986,17 @@ mod tests {
             let inner = Arc::clone(&self.0.lock().unwrap());
             inner.entries()
         }
+
+        fn enumerate(&self) -> ikigai_core::Enumeration {
+            let inner = Arc::clone(&self.0.lock().unwrap());
+            inner.enumerate()
+        }
+    }
+
+    /// Each wrapping space in these tests forwards a listing's gaps (ledger #5549).
+    #[test]
+    fn the_test_wrapping_spaces_forward_their_gaps() {
+        ikigai_core::assert_enumerate_forwarded(|inner| Arc::new(Swappable(Mutex::new(inner))));
     }
 
     /// `urn:peer:doc`, a Source that requires `requires` when it is given.

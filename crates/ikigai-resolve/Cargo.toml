@@ -23,3 +23,5 @@ async-trait = "0.1"
 # The `Failover` a `--prefer` mount is composed with (in ikigai-embedded), so a test can
 # show a mount's refusal does not fall back to the local name (ledger #5658).
 ikigai-throttle = "0.8"
+# The real Turtle (and JSON) Meta renderer, for the mount's description tests (ledger #5549).
+ikigai-vocab = { workspace = true }

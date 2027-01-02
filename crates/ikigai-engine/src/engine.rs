@@ -8632,10 +8632,15 @@ mod tests {
         let notes = engine.last_contract_notes();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].target, "urn:hub:iki:fn:toUpper");
-        assert_eq!(notes[0].reason, error);
-        assert!(notes[0].to_string().starts_with(
-            "contract unavailable for urn:hub:iki:fn:toUpper: unavailable: dial test://peer: connection refused"
-        ));
+        // The contract read is a `Meta`, which the local kernel refuses in its own words, of
+        // the failure's class, with no text from the far side (ledger #5549, core ledger
+        // #5554). The read itself still reaches the mount and names the connection failure.
+        let refused = "unavailable: the contract of urn:hub:iki:fn:toUpper could not be \
+                       obtained, so nothing was run";
+        assert_eq!(notes[0].reason, refused);
+        assert!(notes[0].to_string().starts_with(&format!(
+            "contract unavailable for urn:hub:iki:fn:toUpper: {refused}"
+        )));
     }
 
     /// ledger #98: a contract fetch that FAILS is no longer silent. On a kernel with no Meta

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+**For hosts:** rows titled "contract unavailable" no longer appear in `urn:kernel:catalog`
+and `urn:kernel:actions`. When a mounted peer is silent, its doors are missing for that
+read, and they come back at the next read.
+
+A mount now says why a peer's door has no description, instead of showing a stand-in row
+(ledger #5549). The mount reports one of these outcomes:
+
+- The peer did not answer in time: `Unresolved` with `Timeout`.
+- The peer does not bind the name: `Absent`, for as long as the mount keeps a contract it
+  read (`CONTRACT_TTL`, 5 seconds by default).
+- Any other failure: `Unresolved` with its failure class. The peer's own words are not
+  included.
+
+When a listing fails, the mount reports one gap at its origin and no invented row. A peer
+that does not list its doors is one opaque gap. A walk over a silent peer is therefore not
+complete. A `describe` (a Meta) of such a door is refused in the kernel's own words, of the
+same class. A read (`source`) still goes to the peer, which checks the caller's capability
+and arguments itself. The stderr line for each peer and reason, the 30-second cooldown and
+the contract memo are unchanged. `describe()` and `entries()` answer as before. The
+`ikigai-core` and `ikigai-vocab` floors are now 0.5.20. Nothing stored changes, and the
+wire does not change, so an older peer works as before.
+
 The engine now refuses a piped or positional value when the target declares a closed
 Source action with no inputs. For example, `source urn:test:fixed hello` now reports
 “urn:test:fixed takes no value.” Call the target without the value or choose one that

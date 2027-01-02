@@ -157,6 +157,23 @@ fn assert_refused_by_the_bound(answer: Result<Representation, Error>, target: &s
     }
 }
 
+/// A loop's refusal as the host that started it answers it (ledger #5549): a peer's
+/// `Meta` of a door whose contract it could not read is refused in that peer's kernel's
+/// own words, of the bound's class (`retry-after`, no delay), so the bound's sentence,
+/// which names the copies and the setting, is said on stderr by the host that reached it
+/// and does not travel back over the mounts.
+fn assert_refused_as_a_loop(answer: Result<Representation, Error>, target: &str, what: &str) {
+    match answer {
+        Err(Error::RetryAfter {
+            delay: None,
+            detail,
+        }) => {
+            assert!(detail.contains(target), "{what}: names {target}: {detail}");
+        }
+        other => panic!("{what}: expected the bound's refusal, got {other:?}"),
+    }
+}
+
 // ---- A loop between two hosts --------------------------------------------------------------
 
 /// Two kernels, each overriding `urn:shared:` to the other (section 1 of the mount design).
@@ -220,7 +237,7 @@ fn a_source_of_a_looping_name_ends_with_the_refusal_within_a_second() {
             &Capability::root(),
         ))
     });
-    assert_refused_by_the_bound(answer, "urn:shared:x", "source");
+    assert_refused_as_a_loop(answer, "urn:shared:x", "source");
     // A peer's "not now" to the describe ends that hop: no forward follows it. Without that,
     // each of the eight places on each side fans out again and this took 322 forwards.
     let forwards = to_b.runs().len() + to_a.runs().len();
@@ -235,7 +252,7 @@ fn a_meta_of_a_looping_name_ends_with_the_refusal_within_a_second() {
             .with_arg("as", ArgRef::Inline(b"application/json".to_vec()));
         block_on(Kernel::issue(&a, meta, &Capability::root()))
     });
-    assert_refused_by_the_bound(answer, "urn:shared:x", "meta");
+    assert_refused_as_a_loop(answer, "urn:shared:x", "meta");
 }
 
 #[test]
@@ -629,12 +646,16 @@ fn an_older_peer_answers_with_the_deadline_and_the_bound_in_place() {
 #[test]
 fn a_list_through_two_mounts_that_list_by_scope_ends_within_a_second_in_few_forwards() {
     let (a, _b, to_b, to_a) = two_hosts_over(true);
-    let rows = within_a_second("scoped list", move || Kernel::entries(&a))
-        .expect("the mount says what it could not list");
+    let rows =
+        within_a_second("scoped list", move || Kernel::entries(&a)).expect("the listing ends");
+    // No invented row (ledger #5549): the listing the far host could not finish is a gap
+    // in ITS walk, which the scoped listing it answers leaves out, and a gap does not
+    // cross the wire (the wire is unchanged), so no stand-in row comes back either.
     assert!(
-        rows.iter()
-            .any(|row| row.pattern == "urn:shared:ikigai:mount-unavailable"),
-        "a row names the unlisted mount: {rows:?}"
+        !rows
+            .iter()
+            .any(|row| row.pattern.ends_with(":ikigai:mount-unavailable")),
+        "no stand-in row: {rows:?}"
     );
     // `scoped_entries` lists twice per lap, so without a mount refusing new listings once
     // one was refused the count doubles at every lap.
@@ -773,7 +794,8 @@ fn a_mount_silent_once(listing: bool, meta: bool) -> (Kernel, Stepped) {
 fn a_peer_silent_once_is_back_in_the_catalog_after_the_cooldown() {
     let (local, clock) = a_mount_silent_once(true, false);
     let silent = actions(&local, &Capability::root());
-    assert!(silent.contains("mount-unavailable"), "{silent}");
+    // A gap, not a stand-in row (ledger #5549).
+    assert!(!silent.contains("mount-unavailable"), "{silent}");
     assert!(!silent.contains("urn:far:quick"), "{silent}");
     // Past the cooldown the peer is asked again, and it answers.
     clock.0.fetch_add(31_000, Ordering::SeqCst);
@@ -887,6 +909,10 @@ impl Space for ViaInvoke {
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
         self.0.entries()
     }
+
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        self.0.enumerate()
+    }
 }
 
 struct InvokeOnly(Arc<dyn Endpoint>);
@@ -903,6 +929,14 @@ impl Endpoint for InvokeOnly {
 
     fn meta_failure(&self) -> Option<Error> {
         self.0.meta_failure()
+    }
+
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        self.0.describe_outcome()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.0.checks_arguments_remotely()
     }
 }
 
@@ -1164,6 +1198,10 @@ impl Space for RetryOnce {
     fn entries(&self) -> Option<Vec<SpaceEntry>> {
         self.0.entries()
     }
+
+    fn enumerate(&self) -> ikigai_core::Enumeration {
+        self.0.enumerate()
+    }
 }
 
 struct RetriedOnce(Arc<dyn Endpoint>);
@@ -1184,6 +1222,14 @@ impl Endpoint for RetriedOnce {
     fn meta_failure(&self) -> Option<Error> {
         self.0.meta_failure()
     }
+
+    fn describe_outcome(&self) -> ikigai_core::DescribeOutcome {
+        self.0.describe_outcome()
+    }
+
+    fn checks_arguments_remotely(&self) -> bool {
+        self.0.checks_arguments_remotely()
+    }
 }
 
 #[test]
@@ -1201,4 +1247,11 @@ fn a_retry_directly_around_a_mount_reaches_the_peer() {
         1,
         "the second call reaches the peer"
     );
+}
+
+/// Each wrapping space here forwards a listing's gaps as well as its rows (ledger #5549).
+#[test]
+fn the_wrapping_spaces_forward_their_gaps() {
+    ikigai_core::assert_enumerate_forwarded(|inner| Arc::new(ViaInvoke(inner)));
+    ikigai_core::assert_enumerate_forwarded(|inner| Arc::new(RetryOnce(inner)));
 }
